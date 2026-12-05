@@ -226,13 +226,11 @@ export async function setupFyrox(ctx: Plugin.Context, deps: FyroxDeps = {}) {
       const root = fyroxProject(project)
       if (!root) throw new Error("No Fyrox game project here: name one with project.")
       await assert(context, PERMISSIONS.build, [root])
-      return json(
-        await runCargo(root, {
-          hotReload: args.hot_reload === true,
-          timeoutMs: options.buildTimeoutMs,
-          signal: context.signal,
-        }),
-      )
+      const hotReload = args.hot_reload === true
+      const result = await runCargo(root, { hotReload, timeoutMs: options.buildTimeoutMs, signal: context.signal })
+      // An unfocused editor sleeps: a request wakes it so it reloads the new library now.
+      if (hotReload && result.ok) await call(context, "context").catch(() => undefined)
+      return json(result)
     },
   }
 

@@ -16,7 +16,7 @@ Preview, for Fyrox 2.0.
 3. Rebuild and start the editor. For scripts that reload without restarting the editor, start it in hot-reload mode:
 
    ```sh
-   RUSTFLAGS="-C prefer-dynamic=yes" cargo run --package editor --no-default-features --features "dylib fyroxed_base/backend_opengl" --profile dev-hot-reload
+   RUSTFLAGS="-C prefer-dynamic=yes" cargo run --package editor --no-default-features --features dylib --profile dev-hot-reload
    ```
 
 The editor offers itself to OpenCode when it starts; the first Fyrox tool call of a conversation attaches it.
@@ -43,7 +43,8 @@ Property paths are Fyrox's: fields separated by dots, `[i]` for list items, `Var
 
 ## Notes
 
-- The editor plugin answers on the editor's own thread. While the editor's window is unfocused, Fyrox 2.0 suspends its updates; waking it from another thread needs a change to the editor not yet in Fyrox, so requests can wait until the editor is active again.
+- The editor plugin answers on the editor's own thread. While its window is unfocused, the Fyrox 2.0 editor suspends its updates: requests then answer `busy` until it is active again, unless the editor can be woken from another thread (proposed to Fyrox).
+- In Fyrox 2.0.0-rc.1, a project's hot-reload editor loses its OpenGL backend and closes at startup (fix proposed to Fyrox); until it is merged, hot reload needs a Fyrox with that fix.
 - Hot reload is experimental in Fyrox: if the game behaves strangely after a reload, build the editor normally and restart it.
 
 ## License
