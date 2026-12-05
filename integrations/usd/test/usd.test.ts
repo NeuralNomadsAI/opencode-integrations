@@ -90,13 +90,23 @@ it("drives camera, raycasts screen, applies transactional USD ops with undo, and
         camera_mode: cameraMode,
         data_base64: ONE_PIXEL_PNG,
       }),
-      viewport_frame: () => ({
-        mime: "image/png",
-        width: 1,
-        height: 1,
-        frame_seq: 7,
-        data_base64: ONE_PIXEL_PNG,
-      }),
+      viewport_frame: (params) =>
+        params.format === "rgba_local"
+          ? {
+              mime: "application/octet-stream",
+              format: "rgba_local",
+              width: 2,
+              height: 2,
+              frame_seq: 8,
+              local_rgba: { port: 47900, path: "/api/link/frame.rgba", token: "tok-test-1234" },
+            }
+          : {
+              mime: "image/png",
+              width: 1,
+              height: 1,
+              frame_seq: 7,
+              data_base64: ONE_PIXEL_PNG,
+            },
       viewport_input: (params) => ({
         camera_mode: params.kind === "return_to_agent" ? "agent" : "user",
         revision,
@@ -150,6 +160,26 @@ it("drives camera, raycasts screen, applies transactional USD ops with undo, and
     }
     assert.equal(vpFrame.frame_seq, 7)
     assert.equal(vpFrame.data_base64, ONE_PIXEL_PNG)
+    const vpLocal = (await plugin.rpc("viewportFrame", {
+      sessionID: "ses_test",
+      format: "rgba_local",
+    })) as {
+      format: string
+      frame_seq: number
+      local_rgba?: { port: number; path: string; token: string }
+    }
+    assert.equal(vpLocal.format, "rgba_local")
+    assert.equal(vpLocal.frame_seq, 8)
+    assert.equal(vpLocal.local_rgba?.path, "/api/link/frame.rgba")
+
+    const bundle = (await plugin.rpc("panelBundle", {})) as {
+      manifest: Record<string, unknown>
+      files: Record<string, string>
+    }
+    assert.equal(bundle.manifest.id, "neuralnomads.usd")
+    assert.equal("integration" in bundle.manifest, false)
+    assert.ok(typeof bundle.files["init.js"] === "string" && bundle.files["init.js"].includes("ui.viewport"))
+
     const vpInput = (await plugin.rpc("viewportInput", { sessionID: "ses_test", kind: "orbit", dx: 5, dy: 2 })) as {
       camera_mode: string
     }

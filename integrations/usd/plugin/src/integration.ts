@@ -2,7 +2,7 @@
 // Loading has no side effect: no socket, process, download, or installation; the host is reached
 // only once a session is attached to an offer validated by hello.
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -34,7 +34,7 @@ import {
 } from "./kit.ts"
 import { type EntryPut, methodAttacher } from "./method.ts"
 import { readOptions, type UsdOptions } from "./options.ts"
-import { methodsDir, packageRoot } from "./paths.ts"
+import { methodsDir, packageRoot, panelDir } from "./paths.ts"
 
 export const APP = "usd"
 const NAMESPACE_DESCRIPTION =
@@ -104,6 +104,18 @@ function saveSnapshotFile(base64Png: string, sessionID: string): string {
   return file
 }
 
+const PANEL_MODULE_RE = /^[a-z][a-z0-9_-]{0,39}\.(?:js|ts|jsx|tsx|json)$/
+
+function readPanelBundle(): { manifest: Record<string, unknown>; description: string; files: Record<string, string> } {
+  const manifest = JSON.parse(readFileSync(join(panelDir, "manifest.json"), "utf8")) as Record<string, unknown>
+  const files: Record<string, string> = {}
+  for (const name of readdirSync(panelDir)) {
+    if (name === "manifest.json" || !PANEL_MODULE_RE.test(name)) continue
+    files[name] = readFileSync(join(panelDir, name), "utf8")
+  }
+  return { manifest, description: NAMESPACE_DESCRIPTION, files }
+}
+
 export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
   const env = deps.env ?? process.env
   const options: UsdOptions = readOptions(ctx.options as Record<string, unknown> | undefined, env)
@@ -170,6 +182,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     viewportState: (input) => callViewport("context", input),
     viewportFrame: (input) => callViewport("viewport_frame", input),
     viewportInput: (input) => callViewport("viewport_input", input),
+    panelBundle: async () => readPanelBundle(),
   }
 
   const assert = async (
@@ -338,6 +351,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       viewportState: { input: { type: "object" }, output: { type: "object" } },
       viewportFrame: { input: { type: "object" }, output: { type: "object" } },
       viewportInput: { input: { type: "object" }, output: { type: "object" } },
+      panelBundle: { input: { type: "object" }, output: { type: "object" } },
     },
   }
 

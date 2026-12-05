@@ -6,6 +6,5 @@
   "author": "NeuralNomadsAI",
   "license": "MIT",
   "repository": "https://github.com/NeuralNomadsAI/opencode-integrations",
-  "integration": "usd",
   "permissions": ["session.context", "integration.viewport"]
 }
