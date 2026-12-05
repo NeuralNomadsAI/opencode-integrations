@@ -108,7 +108,7 @@ function handleZoom(ev) {
   if (!ev) return
   const factor = Number(ev.factor || 1)
   if (Number.isFinite(factor) && factor > 0) {
-    void sendInput({ kind: "zoom", factor }, false)
+    void sendInput({ kind: "zoom", factor }, true)
   }
 }
 
@@ -139,16 +139,67 @@ if (codenomad.viewport?.changed) {
 
 void refreshAll()
 
-function renderControls(s) {
+function renderControls(s, wide) {
   const isAgent = s?.camera_mode !== "user"
   const isPt = !!(s?.settings && s.settings.render_mode === "PathTracing")
   const studio = !!s?.settings?.studio_light
   const canUndo = !!(s && s.undo_depth > 0)
   const canRedo = !!(s && s.redo_depth > 0)
   const canBefore = !!s?.has_before_frame
+  const pickedPath = s?.picked?.hit && s.picked.prim_path ? s.picked.prim_path : null
   const statusLine = s
     ? `${s.document || "scene.usda"}${s.unsaved ? "*" : ""} · rev ${s.revision || 0} · ${(s.last_render_ms || 0).toFixed(1)} ms`
     : label("Waiting for usd-previs host…", "En attente d'un hôte usd-previs…")
+
+  const primaryButtons = [
+    ui.button(isAgent ? label("Camera: Agent", "Caméra : Agent") : label("Return to agent", "Rendre à l'agent"), {
+      disabled: !s || isAgent,
+      onPress: () => void sendInput({ kind: "return_to_agent" }, true),
+    }),
+    ui.button(s?.show_before ? label("Before (on)", "Avant (actif)") : label("Before / After", "Avant / Après"), {
+      disabled: !canBefore,
+      onPress: () => void sendInput({ kind: "toggle_before" }, true),
+    }),
+    ui.button(label("Undo", "Annuler"), {
+      disabled: !canUndo,
+      onPress: () => void sendInput({ kind: "undo" }, true),
+    }),
+    ui.button(label("Redo", "Rétablir"), {
+      disabled: !canRedo,
+      onPress: () => void sendInput({ kind: "redo" }, true),
+    }),
+  ]
+  const secondaryButtons = [
+    ui.button(isPt ? "PT" : "RTPT", {
+      disabled: !s,
+      onPress: () =>
+        void sendInput(
+          {
+            kind: "settings",
+            render_mode: isPt ? "RealTimePathTracing" : "PathTracing",
+          },
+          true,
+        ),
+    }),
+    ui.button("Studio", {
+      disabled: !s,
+      onPress: () => void sendInput({ kind: "settings", studio_light: !studio }, true),
+    }),
+    ui.button("USD", {
+      onPress: () => {
+        inspectorOpen = !inspectorOpen
+        if (inspectorOpen) void refreshAll()
+      },
+    }),
+    ui.button("↻", {
+      label: label("Refresh viewport", "Actualiser la vue"),
+      onPress: () => void refreshAll(),
+    }),
+  ]
+
+  const toolbarRows = wide
+    ? [ui.row({ gap: 6 }, [...primaryButtons, ...secondaryButtons])]
+    : [ui.row({ gap: 4 }, primaryButtons), ui.row({ gap: 4 }, secondaryButtons)]
 
   return ui.col(
     { gap: 6, pad: 8 },
@@ -156,50 +207,9 @@ function renderControls(s) {
       s && (s.agent_status || s.agent_focus_prim)
         ? ui.text([s.agent_status, s.agent_focus_prim].filter(Boolean).join(" · "))
         : null,
-      ui.row({ gap: 6, wrap: true }, [
-        ui.button(isAgent ? label("Camera: Agent", "Caméra : Agent") : label("Return to agent", "Rendre à l'agent"), {
-          disabled: !s || isAgent,
-          onPress: () => void sendInput({ kind: "return_to_agent" }, true),
-        }),
-        ui.button(s?.show_before ? label("Before (on)", "Avant (actif)") : label("Before / After", "Avant / Après"), {
-          disabled: !canBefore,
-          onPress: () => void sendInput({ kind: "toggle_before" }, true),
-        }),
-        ui.button(label("Undo", "Annuler"), {
-          disabled: !canUndo,
-          onPress: () => void sendInput({ kind: "undo" }, true),
-        }),
-        ui.button(label("Redo", "Rétablir"), {
-          disabled: !canRedo,
-          onPress: () => void sendInput({ kind: "redo" }, true),
-        }),
-        ui.button(isPt ? "PT" : "RTPT", {
-          disabled: !s,
-          onPress: () =>
-            void sendInput(
-              {
-                kind: "settings",
-                render_mode: isPt ? "RealTimePathTracing" : "PathTracing",
-              },
-              true,
-            ),
-        }),
-        ui.button("Studio", {
-          disabled: !s,
-          onPress: () => void sendInput({ kind: "settings", studio_light: !studio }, true),
-        }),
-        ui.button("USD", {
-          onPress: () => {
-            inspectorOpen = !inspectorOpen
-            if (inspectorOpen) void refreshAll()
-          },
-        }),
-        ui.button("↻", {
-          label: label("Refresh viewport", "Actualiser la vue"),
-          onPress: () => void refreshAll(),
-        }),
-      ]),
+      ...toolbarRows,
       ui.text(statusLine),
+      pickedPath ? ui.text(`${label("Picked", "Sélection")}: ${pickedPath}`) : null,
     ]),
   )
 }
@@ -263,7 +273,9 @@ module.exports = {
       ],
     )
 
-    const side = ui.col({ gap: 4 }, compact([renderControls(state), renderInspector()]))
-    return wide ? ui.row({ gap: 8 }, [ui.col({ grow: 1 }, [viewport]), side]) : ui.col({ gap: 4 }, [viewport, side])
+    const main = ui.col({ grow: 1, gap: 4 }, [viewport, renderControls(state, wide)])
+    const inspector = renderInspector()
+    if (!inspector) return main
+    return wide ? ui.row({ gap: 8 }, [main, inspector]) : ui.col({ gap: 4 }, [main, inspector])
   },
 }
