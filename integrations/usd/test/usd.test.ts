@@ -90,6 +90,17 @@ it("drives camera, raycasts screen, applies transactional USD ops with undo, and
         camera_mode: cameraMode,
         data_base64: ONE_PIXEL_PNG,
       }),
+      viewport_frame: () => ({
+        mime: "image/png",
+        width: 1,
+        height: 1,
+        frame_seq: 7,
+        data_base64: ONE_PIXEL_PNG,
+      }),
+      viewport_input: (params) => ({
+        camera_mode: params.kind === "return_to_agent" ? "agent" : "user",
+        revision,
+      }),
     },
   })
 
@@ -131,6 +142,18 @@ it("drives camera, raycasts screen, applies transactional USD ops with undo, and
     assert.ok(filePart && filePart.type === "file")
     assert.equal(filePart.mime, "image/png")
     assert.ok(existsSync(fileURLToPath(filePart.uri)))
+
+    // Viewport RPC bridge (used by CodeNomad server-rs -> ui.viewport)
+    const vpFrame = (await plugin.rpc("viewportFrame", { sessionID: "ses_test", format: "png" })) as {
+      frame_seq: number
+      data_base64: string
+    }
+    assert.equal(vpFrame.frame_seq, 7)
+    assert.equal(vpFrame.data_base64, ONE_PIXEL_PNG)
+    const vpInput = (await plugin.rpc("viewportInput", { sessionID: "ses_test", kind: "orbit", dx: 5, dy: 2 })) as {
+      camera_mode: string
+    }
+    assert.equal(vpInput.camera_mode, "user")
 
     // Ensure mode_conflict hint surfaces when user takes over camera
     cameraMode = "user"

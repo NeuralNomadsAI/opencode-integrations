@@ -133,6 +133,25 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     now: deps.now,
     owns: (sessionID) => bindings.snapshot(sessionID),
   })
+  const resolveViewportEndpoint = (sessionID: unknown) => {
+    if (typeof sessionID !== "string" || !sessionID) return null
+    const bound = registry.binding(sessionID)
+    return bound ? { endpoint: bound.endpoint, scriptHandle: bound.scriptHandle } : null
+  }
+
+  const callViewport = async (method: "context" | "viewport_frame" | "viewport_input", input: unknown) => {
+    const payload = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>
+    const target = resolveViewportEndpoint(payload.sessionID)
+    if (!target) return { status: "unavailable" }
+    const { sessionID: _sid, integration: _int, ...params } = payload
+    return await requestHost(
+      target.endpoint,
+      method,
+      { script_handle: target.scriptHandle, ...params },
+      { timeoutMs: 10_000 },
+    )
+  }
+
   const handlers: Record<string, (input: unknown, context?: { signal?: AbortSignal }) => Promise<unknown>> = {
     ...rpc.handlers,
     advertise: trackAdvertise(registry, (input) => rpc.handlers.advertise?.(input) as Promise<unknown>, APP),
@@ -148,6 +167,9 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         await attachments.forget(sessionID)
       return rpc.handlers.detachHost?.(input, context)
     },
+    viewportState: (input) => callViewport("context", input),
+    viewportFrame: (input) => callViewport("viewport_frame", input),
+    viewportInput: (input) => callViewport("viewport_input", input),
   }
 
   const assert = async (
@@ -309,9 +331,19 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     disconnect()
     for (const registration of registrations.splice(0).reverse()) await registration.dispose().catch(() => {})
   }
+  const rpcDef = {
+    ...rpc.definition,
+    methods: {
+      ...rpc.definition.methods,
+      viewportState: { input: { type: "object" }, output: { type: "object" } },
+      viewportFrame: { input: { type: "object" }, output: { type: "object" } },
+      viewportInput: { input: { type: "object" }, output: { type: "object" } },
+    },
+  }
+
   try {
     await attachments.load()
-    const registration = await ctx.rpc.register(rpc.definition as never, handlers as never)
+    const registration = await ctx.rpc.register(rpcDef as never, handlers as never)
     registrations.push(registration)
     disconnect = rpc.connect(registration as never)
     registrations.push(
