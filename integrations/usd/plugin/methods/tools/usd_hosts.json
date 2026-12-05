@@ -1,0 +1,13 @@
+{
+  "name": "usd_hosts",
+  "domain": "tools",
+  "description": "List live usd-previs RTX hosts offered to OpenCode, or attach/detach one by offer_id for this conversation.",
+  "kind": "host-backed",
+  "risk": "read",
+  "args": {
+    "action": { "type": "string", "enum": ["list", "attach", "detach"] },
+    "offer_id": { "type": "string", "description": "Offer ID to attach." },
+    "takeover": { "type": "boolean", "description": "Attach even if another conversation holds the host." }
+  },
+  "execution": { "strategy": "plugin_internal" }
+}

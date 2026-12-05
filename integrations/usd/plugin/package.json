@@ -1,0 +1,70 @@
+{
+  "name": "@neuralnomads/opencode-usd",
+  "version": "0.1.0",
+  "description": "OpenCode for USD RTX: agent-driven OpenUSD Composer & RTX viewport through an authenticated local usd-previs host (ovstage + ovrtx), with typed scene edits, undo, raycast picking, and live snapshots.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "opencode-integration",
+    "opencode",
+    "usd",
+    "openusd",
+    "rtx"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/NeuralNomadsAI/opencode-integrations",
+    "directory": "integrations/usd/plugin"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "methods",
+    "host",
+    "panel",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "build:host": "node scripts/build-host.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.2.0 || ^0.0.0-dev"
+  },
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.2.5",
+    "@opencode/client": "2.2.5",
+    "esbuild": "0.28.2"
+  },
+  "opencodeIntegration": {
+    "spec": 0,
+    "id": "usd",
+    "displayName": "OpenCode for USD RTX",
+    "family": "native",
+    "plugin": "neuralnomads.usd",
+    "rpc": "neuralnomads.usd",
+    "host": {
+      "app": "usd",
+      "protocol": 1,
+      "range": "^0.1.0",
+      "appVersions": ">=0.1.0",
+      "payload": "host/usd/opencode_link-0.1.0.zip",
+      "sha256": "b6cfbd94ef6f735b1a8a3af78450df331c5becd0c3b31974a3e565766442cb3d"
+    }
+  }
+}

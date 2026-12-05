@@ -1,0 +1,9 @@
+{
+  "name": "usd_context",
+  "domain": "tools",
+  "description": "Read the live state of the attached OpenUSD RTX viewport: scene file, revision, camera, camera_mode (agent or user), selection/picked prim with 3D world position and normal, visible prims with projected screen coordinates [0..1], bookmarks, agent status, and undo depth.",
+  "kind": "host-backed",
+  "risk": "read",
+  "args": {},
+  "execution": { "strategy": "host_method", "method": "context" }
+}

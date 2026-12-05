@@ -1,0 +1,11 @@
+{
+  "name": "usd_undo",
+  "domain": "tools",
+  "description": "Undo or redo the last transactional USD stage edit.",
+  "kind": "host-backed",
+  "risk": "write",
+  "args": {
+    "direction": { "type": "string", "enum": ["undo", "redo"], "description": "Default undo." }
+  },
+  "execution": { "strategy": "host_method", "method": "undo" }
+}

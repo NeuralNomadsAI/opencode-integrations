@@ -1,0 +1,8 @@
+{
+  "name": "usd-previs",
+  "version": "0.1.0",
+  "protocol": 1,
+  "rpc": "neuralnomads.usd",
+  "description": "Zero-Python OpenUSD RTX agentic host (ovstage + ovrtx + OpenCode Link)",
+  "nvidiaRuntimeConsent": "Requires an NVIDIA RTX GPU; downloads official NVIDIA ovstage and ovrtx runtimes directly from NVIDIA GitHub Releases on first install."
+}

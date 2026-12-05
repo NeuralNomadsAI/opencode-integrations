@@ -1,0 +1,12 @@
+{
+  "name": "usd_tree",
+  "domain": "tools",
+  "description": "Read the OpenUSD prim hierarchy of the attached stage, optionally rooted at a prim path.",
+  "kind": "host-backed",
+  "risk": "read",
+  "args": {
+    "root": { "type": "string", "description": "Optional USD prim path root (default /)." },
+    "max_depth": { "type": "integer", "description": "Maximum tree depth (1 to 12, default 6)." }
+  },
+  "execution": { "strategy": "host_method", "method": "tree" }
+}
