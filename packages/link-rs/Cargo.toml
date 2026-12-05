@@ -1,0 +1,13 @@
+[package]
+name = "opencode-link"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "OpenCode Link host side for Rust applications: authenticated loopback requests and announcement to OpenCode (spec/README.md, protocol 1)."
+publish = false
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.3"
+serde_json = "1"
+sha2 = "0.10"

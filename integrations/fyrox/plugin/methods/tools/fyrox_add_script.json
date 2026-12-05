@@ -1,0 +1,23 @@
+{
+  "name": "fyrox_add_script",
+  "domain": "tools",
+  "description": "Attach a script of the game (a name fyrox_types lists) to a node, as one undo step; then set its fields with fyrox_set on scripts[i].",
+  "kind": "host-backed",
+  "risk": "write",
+  "args": {
+    "node": {
+      "type": "string",
+      "required": true,
+      "description": "A node handle \"index:generation\" from fyrox_tree."
+    },
+    "script": {
+      "type": "string",
+      "required": true,
+      "description": "Script name from fyrox_types."
+    }
+  },
+  "execution": {
+    "strategy": "host_method",
+    "method": "add_script"
+  }
+}

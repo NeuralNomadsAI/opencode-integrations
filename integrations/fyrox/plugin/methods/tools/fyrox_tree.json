@@ -1,0 +1,21 @@
+{
+  "name": "fyrox_tree",
+  "domain": "tools",
+  "description": "The scene's node tree: handle (\"index:generation\"), name, type, scripts and children, from the scene's content root or from node, down to depth (default 8, at most 500 nodes).",
+  "kind": "host-backed",
+  "risk": "read",
+  "args": {
+    "node": {
+      "type": "string",
+      "description": "Start from this node handle."
+    },
+    "depth": {
+      "type": "integer",
+      "description": "Levels below the start, default 8."
+    }
+  },
+  "execution": {
+    "strategy": "host_method",
+    "method": "tree"
+  }
+}

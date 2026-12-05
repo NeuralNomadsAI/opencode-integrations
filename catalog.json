@@ -74,6 +74,24 @@
       "sources": { "git": ["github:NeuralNomadsAI/opencode-integrations#main::path:integrations/godot/plugin"] }
     },
     {
+      "id": "fyrox",
+      "package": "@neuralnomads/opencode-fyrox",
+      "range": "^0.1",
+      "displayName": "OpenCode for Fyrox",
+      "family": "native",
+      "plugin": "neuralnomads.fyrox",
+      "rpc": "neuralnomads.fyrox",
+      "summary": {
+        "en": "Build games in the Fyrox editor from any OpenCode conversation: scenes read and changed through reflection with the editor's undo, scripts compiled and hot-reloaded, the game run from the editor.",
+        "fr": "Construire des jeux dans l'éditeur Fyrox depuis toute conversation OpenCode : scènes lues et modifiées par réflexion avec l'annulation de l'éditeur, scripts compilés et rechargés à chaud, jeu lancé depuis l'éditeur."
+      },
+      "app": { "name": "Fyrox", "versions": ">=2.0 <3" },
+      "host": { "protocol": 1, "range": "^0.1.0" },
+      "docs": "https://github.com/NeuralNomadsAI/opencode-integrations/blob/main/integrations/fyrox/plugin/README.md",
+      "status": "preview",
+      "sources": { "git": ["github:NeuralNomadsAI/opencode-integrations#main::path:integrations/fyrox/plugin"] }
+    },
+    {
       "id": "houdini",
       "package": "@neuralnomads/opencode-houdini",
       "range": "^0.4",

@@ -1,0 +1,12 @@
+{
+  "name": "fyrox_types",
+  "domain": "tools",
+  "description": "What can be created: node kinds (group, variants, description) and the game's scripts (name, source file) the editor knows now.",
+  "kind": "host-backed",
+  "risk": "read",
+  "args": {},
+  "execution": {
+    "strategy": "host_method",
+    "method": "node_types"
+  }
+}

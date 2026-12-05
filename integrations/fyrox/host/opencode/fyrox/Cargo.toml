@@ -1,0 +1,13 @@
+[package]
+name = "opencode_link_fyrox"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "OpenCode Link for the Fyrox editor: lets OpenCode read and change the open scene."
+publish = false
+
+# Installed in the game project next to its editor, so it builds with the project's own Fyrox.
+[dependencies]
+fyroxed_base = { workspace = true }
+opencode-link = { path = "../link" }
+serde_json = "1"

@@ -1,0 +1,20 @@
+{
+  "name": "fyrox_build",
+  "domain": "tools",
+  "description": "Compile the project's game crate with cargo and return its errors and warnings as data (file, line, message). hot_reload: build the hot-reload library instead, which an editor started in hot-reload mode loads by itself.",
+  "kind": "hostless",
+  "risk": "write",
+  "args": {
+    "project": {
+      "type": "string",
+      "description": "Game project folder; by default the attached editor's project."
+    },
+    "hot_reload": {
+      "type": "boolean",
+      "description": "Build game_dylib for code hot reloading."
+    }
+  },
+  "execution": {
+    "strategy": "plugin"
+  }
+}
