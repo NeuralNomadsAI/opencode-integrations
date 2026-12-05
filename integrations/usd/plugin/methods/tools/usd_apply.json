@@ -1,0 +1,24 @@
+{
+  "name": "usd_apply",
+  "domain": "tools",
+  "description": "Apply 1 to 50 typed OpenUSD Composer operations atomically with revision checking, command_id idempotency, transactional undo, and before/after frame capture: prim.create, prim.delete, prim.set_transform, prim.set_attribute, prim.bind_material, prim.set_visibility, prim.add_reference, material.create, stage.set_metadata.",
+  "kind": "host-backed",
+  "risk": "write",
+  "args": {
+    "if_revision": { "type": "integer", "required": true, "description": "Revision from your last usd_context." },
+    "command_id": {
+      "type": "string",
+      "required": true,
+      "description": "Idempotent ID: replaying applies nothing twice."
+    },
+    "summary": { "type": "string", "description": "Short label shown in the undo history." },
+    "save": { "type": "boolean", "description": "Also save the .usda file to disk immediately (default false)." },
+    "operations": {
+      "type": "array",
+      "required": true,
+      "items": { "type": "object" },
+      "description": "Array of {op, ...} USD operations."
+    }
+  },
+  "execution": { "strategy": "host_method", "method": "apply" }
+}

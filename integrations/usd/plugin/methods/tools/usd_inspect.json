@@ -1,0 +1,15 @@
+{
+  "name": "usd_inspect",
+  "domain": "tools",
+  "description": "Inspect one USD prim in detail: type, specifier, xform, world position, projected screen coordinates, material binding, references, attributes, and direct children.",
+  "kind": "host-backed",
+  "risk": "read",
+  "args": {
+    "path": {
+      "type": "string",
+      "required": true,
+      "description": "USD prim path (for example /World/Set/HeroMonolith)."
+    }
+  },
+  "execution": { "strategy": "host_method", "method": "inspect" }
+}

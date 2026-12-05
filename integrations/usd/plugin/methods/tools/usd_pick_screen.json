@@ -1,0 +1,13 @@
+{
+  "name": "usd_pick_screen",
+  "domain": "tools",
+  "description": "Raycast normalized viewport coordinates (x, y in [0, 1], origin top-left) directly into the RTX viewport to identify the exact USD prim, 3D world hit point, and surface normal without asking the user to click.",
+  "kind": "host-backed",
+  "risk": "read",
+  "args": {
+    "x": { "type": "number", "required": true, "description": "Normalized horizontal screen coordinate in [0, 1]." },
+    "y": { "type": "number", "required": true, "description": "Normalized vertical screen coordinate in [0, 1]." },
+    "highlight": { "type": "boolean", "description": "Highlight the picked prim with the RTX outline (default true)." }
+  },
+  "execution": { "strategy": "host_method", "method": "pick_screen" }
+}

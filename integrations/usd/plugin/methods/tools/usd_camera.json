@@ -1,0 +1,22 @@
+{
+  "name": "usd_camera",
+  "domain": "tools",
+  "description": "Drive the RTX viewport camera: frame a prim, apply a preset (front, back, left, right, top, iso, hero), set eye/target or yaw/pitch/distance/focal_length_mm, or save/load named camera bookmarks. Respects user camera takeover unless force is true.",
+  "kind": "host-backed",
+  "risk": "write",
+  "args": {
+    "eye": { "type": "array", "items": { "type": "number" }, "description": "Camera eye position [x, y, z]." },
+    "target": { "type": "array", "items": { "type": "number" }, "description": "Look-at target [x, y, z]." },
+    "yaw_rad": { "type": "number" },
+    "pitch_rad": { "type": "number" },
+    "distance": { "type": "number" },
+    "focal_length_mm": { "type": "number" },
+    "preset": { "type": "string", "enum": ["front", "back", "left", "right", "top", "iso", "hero"] },
+    "frame_prim": { "type": "string", "description": "USD prim path to frame smoothly." },
+    "frame_radius": { "type": "number", "description": "Optional framing radius override." },
+    "bookmark_save": { "type": "string", "description": "Save current camera under this bookmark name." },
+    "bookmark_load": { "type": "string", "description": "Restore a saved camera bookmark by name." },
+    "force": { "type": "boolean", "description": "Take back camera even if camera_mode is user." }
+  },
+  "execution": { "strategy": "host_method", "method": "camera" }
+}

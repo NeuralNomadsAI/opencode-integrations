@@ -1,0 +1,17 @@
+{
+  "name": "usd_focus",
+  "domain": "tools",
+  "description": "Show agent presence in the 3D viewport: highlight a prim with the RTX outline, set a short status label, or place numbered 3D disambiguation markers (1, 2) on candidate prims/positions.",
+  "kind": "host-backed",
+  "risk": "write",
+  "args": {
+    "prim_path": { "type": "string", "description": "USD prim path to highlight (empty string clears)." },
+    "status": { "type": "string", "description": "Short live status shown in the viewport strip (empty clears)." },
+    "markers": {
+      "type": "array",
+      "items": { "type": "object" },
+      "description": "3D pins [{label, prim_path?, world_pos?}] projected onto the viewport."
+    }
+  },
+  "execution": { "strategy": "host_method", "method": "focus" }
+}

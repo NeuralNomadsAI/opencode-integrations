@@ -1,0 +1,20 @@
+{
+  "name": "usd_viewport",
+  "domain": "tools",
+  "description": "Inspect or control the RTX viewport: take a PNG snapshot (returned as an image attachment), change render_mode (RealTimePathTracing or PathTracing), studio_light, time_code, resolution, toggle show_before, return camera to agent, or open/reload a USD scene.",
+  "kind": "host-backed",
+  "risk": "write",
+  "args": {
+    "action": { "type": "string", "enum": ["snapshot", "settings", "open_scene", "reload"] },
+    "samples": { "type": "integer", "description": "Snapshot sample count (1 to 64, default 4)." },
+    "render_mode": { "type": "string", "enum": ["RealTimePathTracing", "PathTracing"] },
+    "studio_light": { "type": "boolean" },
+    "time_code": { "type": "number" },
+    "width": { "type": "integer" },
+    "height": { "type": "integer" },
+    "show_before": { "type": "boolean" },
+    "return_camera_to_agent": { "type": "boolean" },
+    "path": { "type": "string", "description": "USD scene file path for action open_scene." }
+  },
+  "execution": { "strategy": "host_method", "method": "snapshot" }
+}

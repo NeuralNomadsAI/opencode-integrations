@@ -1,0 +1,9 @@
+{
+  "name": "usd_save",
+  "domain": "tools",
+  "description": "Save the live OpenUSD working layer atomically to the root .usda file on disk.",
+  "kind": "host-backed",
+  "risk": "write",
+  "args": {},
+  "execution": { "strategy": "host_method", "method": "save" }
+}
