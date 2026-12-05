@@ -1,0 +1,14 @@
+#usda 1.0
+(
+    customLayerData = {
+        dictionary cameraSettings = {
+            dictionary Perspective = {
+                double3 position = (0.8659840238436537, -3.4576100785554287, 0.9957673635717587)
+                double3 target = (0, 0, 0.85)
+            }
+        }
+    }
+    metersPerUnit = 1
+    upAxis = "Z"
+    subLayers = [@https://omniverse-content-production.s3.us-west-2.amazonaws.com/Samples/Robot-OVRTX/robot-ovrtx.usda@]
+)
