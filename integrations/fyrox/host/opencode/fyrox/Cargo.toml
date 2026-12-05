@@ -10,4 +10,5 @@ publish = false
 [dependencies]
 fyroxed_base = { workspace = true }
 opencode-link = { path = "../link" }
+base64 = "0.22"
 serde_json = "1"

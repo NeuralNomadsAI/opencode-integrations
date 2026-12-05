@@ -1,0 +1,17 @@
+{
+  "name": "fyrox_viewport",
+  "domain": "tools",
+  "description": "See the editor's scene view as an image (action snapshot, the default), or move its camera first and see the result: frame (fit a node, or the selection), orbit and pan (dx, dy in pixels), zoom (factor above 1 moves closer), pick (x, y from 0 to 1 across the view: selects and returns the node there). The same view streams to the Fyrox panel of CodeNomad.",
+  "kind": "host-backed",
+  "risk": "read",
+  "args": {
+    "action": { "type": "string", "description": "snapshot (default), frame, orbit, pan, zoom or pick." },
+    "node": { "type": "string", "description": "frame: the node handle to fit; default the selection." },
+    "x": { "type": "number", "description": "pick: 0 (left) to 1 (right)." },
+    "y": { "type": "number", "description": "pick: 0 (top) to 1 (bottom)." },
+    "dx": { "type": "number", "description": "orbit, pan: horizontal pixels." },
+    "dy": { "type": "number", "description": "orbit, pan: vertical pixels." },
+    "factor": { "type": "number", "description": "zoom: above 1 moves closer." }
+  },
+  "execution": { "strategy": "host_method", "method": "viewport_frame" }
+}

@@ -23,6 +23,7 @@
   "files": [
     "dist",
     "methods",
+    "panel",
     "host",
     "README.md",
     "LICENSE"
@@ -61,7 +62,7 @@
       "range": "^0.1.0",
       "appVersions": ">=2.0 <3",
       "payload": "host/fyrox/opencode_link-0.1.0.zip",
-      "sha256": "4668e9849ab3d5239cf2c725608589c33b9b2beabd5b6a68cc7d49f5a264aab6"
+      "sha256": "f0dd84a7d2b274601b8e75068d9f2ff238dc86afeed90ff667ee22518c4862fa"
     }
   }
 }

@@ -303,7 +303,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn hex_secret(bytes: usize) -> String {
+/// A random secret of ytes bytes, as hex.
+pub fn hex_secret(bytes: usize) -> String {
     let mut buffer = vec![0u8; bytes];
     getrandom::fill(&mut buffer).expect("operating system random source");
     hex(&buffer)

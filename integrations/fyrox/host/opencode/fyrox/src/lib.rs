@@ -3,11 +3,14 @@
 //! Requests arrive on the link's threads and wait in a queue; the editor's own thread answers
 //! them in `on_update`. Changes go through the editor's command stack (undo included) and are
 //! answered in `on_post_update`, once the editor has executed them, with the value read back.
+//! The scene view is streamed to CodeNomad while a client watches it (see `stream`).
 //!
 //! Register it in the project's `editor/src/main.rs`, before `editor.run(event_loop)`:
 //! `editor.add_editor_plugin(opencode_link_fyrox::OpenCodeLink::new(&event_loop));`
 
+mod stream;
 mod value;
+mod view;
 
 use fyroxed_base::{
     Editor, Message, Mode,
@@ -37,9 +40,12 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use stream::Stream;
 
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_TREE_NODES: usize = 500;
+/// Frames to stream after a change: the editor renders it on the next frame.
+const FRAMES_AFTER_CHANGE: u32 = 3;
 
 /// What a change waits for before its answer.
 enum After {
@@ -55,9 +61,12 @@ enum After {
 pub struct OpenCodeLink {
     proxy: Arc<Mutex<EventLoopProxy<()>>>,
     link: Option<Link>,
+    stream: Option<Stream>,
     revision: u64,
     stack_mark: (String, usize, Option<usize>),
     waiting: Vec<(Request, After)>,
+    frames_owed: u32,
+    last_state: Value,
 }
 
 impl OpenCodeLink {
@@ -65,17 +74,36 @@ impl OpenCodeLink {
         Self {
             proxy: Arc::new(Mutex::new(event_loop.create_proxy())),
             link: None,
+            stream: None,
             revision: 0,
             stack_mark: Default::default(),
             waiting: Vec::new(),
+            frames_owed: 0,
+            last_state: Value::Null,
         }
+    }
+
+    fn waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let proxy = self.proxy.clone();
+        Arc::new(move || {
+            let _ = proxy.lock().unwrap().send_event(());
+        })
+    }
+
+    fn context(&self, editor: &Editor) -> Value {
+        let mut out = context(editor, self.revision);
+        if let Some(stream) = &self.stream {
+            out["direct_stream"] = json!({ "port": stream.port, "token": stream.token });
+        }
+        out
     }
 }
 
 fn capabilities() -> Value {
     json!({
         "methods": ["hello", "context", "tree", "inspect", "set", "create", "delete", "reparent",
-                    "add_script", "types", "undo", "redo", "save", "open_scene", "play", "stop"],
+                    "add_script", "types", "undo", "redo", "save", "open_scene", "play", "stop",
+                    "viewport_frame", "viewport_input"],
         "operations": [],
         // Each change is one command of the editor's undo stack.
         "undo": "transactional",
@@ -103,7 +131,6 @@ fn document(editor: &Editor) -> Document {
 
 impl EditorPlugin for OpenCodeLink {
     fn on_start(&mut self, editor: &mut Editor) {
-        let proxy = self.proxy.clone();
         let config = Config {
             rpc: "neuralnomads.fyrox".into(),
             protocol: 1,
@@ -113,11 +140,14 @@ impl EditorPlugin for OpenCodeLink {
             offer_prefix: "fyrox".into(),
             reply_timeout: Duration::from_secs(10),
         };
-        match Link::start(config, document(editor), move || {
-            let _ = proxy.lock().unwrap().send_event(());
-        }) {
+        let wake = self.waker();
+        match Link::start(config, document(editor), move || wake()) {
             Ok(link) => self.link = Some(link),
             Err(error) => fyrox::core::log::Log::err(format!("OpenCode Link could not listen: {error}")),
+        }
+        match Stream::start(opencode_link::hex_secret(32), self.waker()) {
+            Ok(stream) => self.stream = Some(stream),
+            Err(error) => fyrox::core::log::Log::err(format!("OpenCode viewport could not listen: {error}")),
         }
     }
 
@@ -127,9 +157,20 @@ impl EditorPlugin for OpenCodeLink {
             document.revision = self.revision;
             link.set_document(document);
         }
+        self.frames_owed = FRAMES_AFTER_CHANGE;
     }
 
     fn on_update(&mut self, editor: &mut Editor, _: ApplicationLoopController) {
+        if let Some(stream) = &self.stream {
+            for command in stream.take_commands() {
+                // A new client (its first command is refresh) needs the state too.
+                if command.get("kind").and_then(Value::as_str) == Some("refresh") {
+                    self.last_state = Value::Null;
+                }
+                view::apply(editor, &command);
+                self.frames_owed = FRAMES_AFTER_CHANGE;
+            }
+        }
         let Some(link) = &self.link else { return };
         let mut requests = Vec::new();
         while let Some(request) = link.try_recv() {
@@ -139,10 +180,28 @@ impl EditorPlugin for OpenCodeLink {
             if request.expired() {
                 continue;
             }
-            match handle(editor, &request, self.revision) {
-                Ok(Ok(answer)) => request.reply(Ok(answer)),
-                Ok(Err(after)) => self.waiting.push((request, after)),
-                Err(error) => request.reply(Err(error)),
+            match request.method.as_str() {
+                "context" => {
+                    let mut answer = self.context(editor);
+                    if request.params.get("include_tree").and_then(Value::as_bool) == Some(true) {
+                        answer["tree"] = scene_tree(editor, 6);
+                    }
+                    request.reply(Ok(answer));
+                }
+                "viewport_frame" => {
+                    let answer = view::snapshot(editor, request.params.get("max_width").and_then(Value::as_u64));
+                    request.reply(answer);
+                }
+                "viewport_input" => {
+                    let result = view::apply(editor, &request.params);
+                    self.frames_owed = FRAMES_AFTER_CHANGE;
+                    request.reply(Ok(json!({ "status": "ok", "result": result })));
+                }
+                _ => match handle(editor, &request, self.revision) {
+                    Ok(Ok(answer)) => request.reply(Ok(answer)),
+                    Ok(Err(after)) => self.waiting.push((request, after)),
+                    Err(error) => request.reply(Err(error)),
+                },
             }
         }
     }
@@ -153,6 +212,7 @@ impl EditorPlugin for OpenCodeLink {
         if mark != self.stack_mark {
             self.stack_mark = mark;
             self.revision += 1;
+            self.frames_owed = FRAMES_AFTER_CHANGE;
             if let Some(link) = &self.link {
                 link.set_revision(self.revision);
             }
@@ -160,6 +220,32 @@ impl EditorPlugin for OpenCodeLink {
         for (request, after) in std::mem::take(&mut self.waiting) {
             let answer = settle(editor, after, self.revision);
             request.reply(answer);
+        }
+        self.stream_view(editor);
+    }
+}
+
+impl OpenCodeLink {
+    // Streams the state when it changes, and the view for a few frames after each change.
+    fn stream_view(&mut self, editor: &Editor) {
+        let state = self.context(editor);
+        let Some(stream) = &mut self.stream else { return };
+        if !stream.has_clients() {
+            return;
+        }
+        if state != self.last_state {
+            stream.publish_state(&state);
+            self.last_state = state;
+        }
+        if self.frames_owed == 0 {
+            return;
+        }
+        self.frames_owed -= 1;
+        if let Some((width, height, rgba)) = view::read_frame(editor) {
+            stream.publish_frame(width, height, &rgba);
+        }
+        if self.frames_owed > 0 {
+            (self.waker())();
         }
     }
 }
@@ -211,7 +297,6 @@ fn handle(editor: &mut Editor, request: &Request, revision: u64) -> Result<Resul
         ));
     }
     match request.method.as_str() {
-        "context" => Ok(Ok(context(editor, revision))),
         "types" => Ok(Ok(json!({ "nodes": node_types(editor), "scripts": script_types(editor) }))),
         "undo" => {
             editor.message_sender.send(Message::UndoCurrentSceneCommand);
@@ -296,6 +381,14 @@ fn script_types(editor: &Editor) -> Value {
         .map(|c| json!({ "name": c.name, "source": c.source_path, "assembly": c.assembly_name }))
         .collect();
     Value::Array(scripts)
+}
+
+/// The current game scene's nodes from its content root, or null.
+fn scene_tree(editor: &Editor, depth: usize) -> Value {
+    let entry = editor.scenes.current_scene_entry_ref();
+    let Some(game_scene) = entry.controller.downcast_ref::<GameScene>() else { return Value::Null };
+    let mut budget = MAX_TREE_NODES;
+    tree(&editor.engine.scenes[game_scene.scene].graph, game_scene.scene_content_root, depth, &mut budget)
 }
 
 fn tree(graph: &fyrox::scene::graph::Graph, root: Handle<Node>, depth: usize, budget: &mut usize) -> Value {

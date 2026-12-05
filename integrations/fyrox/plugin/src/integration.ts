@@ -2,8 +2,10 @@
 // Loading has no side effect: no socket, process or installation; the editor is reached only once a
 // session is attached to an offer validated by hello.
 
-import { readFileSync } from "node:fs"
+import { readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
 
 import type { Plugin } from "@opencode/plugin"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
@@ -21,6 +23,7 @@ import {
   type HostError,
   hostErrorWith,
   type IntegrationMarker,
+  isRecord,
   isWslDaemon,
   loadMethodRegistry,
   type OfferRegistry,
@@ -33,7 +36,8 @@ import {
 } from "./kit.ts"
 import { type EntryPut, methodAttacher } from "./method.ts"
 import { type FyroxOptions, readOptions } from "./options.ts"
-import { methodsDir, packageRoot } from "./paths.ts"
+import { methodsDir, packageRoot, panelDir } from "./paths.ts"
+import { encodePng } from "./png.ts"
 
 export const APP = "fyrox"
 const NAMESPACE_DESCRIPTION =
@@ -94,6 +98,18 @@ const json = (value: unknown) => {
     : text
 }
 
+const PANEL_MODULE = /^[a-z][a-z0-9_-]{0,39}\.(?:js|json)$/
+
+// The panel CodeNomad shows next to the conversation: its manifest and its modules.
+function readPanelBundle() {
+  const manifest = JSON.parse(readFileSync(join(panelDir, "manifest.json"), "utf8")) as Record<string, unknown>
+  const files: Record<string, string> = {}
+  for (const name of readdirSync(panelDir)) {
+    if (name !== "manifest.json" && PANEL_MODULE.test(name)) files[name] = readFileSync(join(panelDir, name), "utf8")
+  }
+  return { manifest, description: NAMESPACE_DESCRIPTION, files }
+}
+
 export async function setupFyrox(ctx: Plugin.Context, deps: FyroxDeps = {}) {
   const env = deps.env ?? process.env
   const options: FyroxOptions = readOptions(ctx.options as Record<string, unknown> | undefined, env)
@@ -141,6 +157,22 @@ export async function setupFyrox(ctx: Plugin.Context, deps: FyroxDeps = {}) {
         await attachments.forget(sessionID)
       return rpc.handlers.detachHost?.(input, context)
     },
+    // CodeNomad's ui.viewport: the state (with the direct stream's port and token), a frame, a command.
+    viewportState: (input) => callViewport("context", input),
+    viewportFrame: (input) => callViewport("viewport_frame", input),
+    viewportInput: (input) => callViewport("viewport_input", input),
+    panelBundle: async () => readPanelBundle(),
+  }
+
+  async function callViewport(method: string, input: unknown) {
+    const {
+      sessionID,
+      integration: _integration,
+      ...params
+    } = (isRecord(input) ? input : {}) as Record<string, unknown>
+    const bound = typeof sessionID === "string" ? registry.binding(sessionID) : undefined
+    if (!bound) return { status: "unavailable" }
+    return requestHost(bound.endpoint, method, { ...params, script_handle: bound.scriptHandle }, { timeoutMs: 10_000 })
   }
 
   const assert = async (context: ToolContext, action: string, resources: string[]) => {
@@ -201,7 +233,27 @@ export async function setupFyrox(ctx: Plugin.Context, deps: FyroxDeps = {}) {
       await assert(context, PERMISSIONS.install, [project ?? "(no folder)"])
       return json(installHost(marker, project))
     },
-    fyrox_context: async (_args, context) => json(await call(context, "context")),
+    fyrox_context: async (_args, context) => {
+      // The stream's port and token are for CodeNomad's view, not for the agent.
+      const { direct_stream: _stream, ...out } = (await call(context, "context")) as Record<string, unknown>
+      return json(out)
+    },
+    async fyrox_viewport(args, context) {
+      const { action = "snapshot", ...rest } = args
+      let result: unknown
+      if (action !== "snapshot") result = await call(context, "viewport_input", { kind: action, ...rest })
+      const frame = (await call(context, "viewport_frame", { max_width: 1280 })) as {
+        width: number
+        height: number
+        rgba_base64: string
+      }
+      const file = join(tmpdir(), `fyrox-view-${context.sessionID.replace(/\W/g, "_")}-${Date.now()}.png`)
+      writeFileSync(file, encodePng(frame.width, frame.height, Buffer.from(frame.rgba_base64, "base64")))
+      return [
+        { type: "text", text: json({ width: frame.width, height: frame.height, ...(result ? { result } : {}) }) },
+        { type: "file", uri: pathToFileURL(file).href, mime: "image/png", name: "fyrox-view.png" },
+      ]
+    },
     fyrox_tree: async (args, context) => json(await call(context, "tree", args)),
     fyrox_inspect: async (args, context) => json(await call(context, "inspect", args)),
     fyrox_types: async (_args, context) => json(await call(context, "types")),
@@ -259,7 +311,15 @@ export async function setupFyrox(ctx: Plugin.Context, deps: FyroxDeps = {}) {
 
   try {
     await attachments.load()
-    const registration = await ctx.rpc.register(rpc.definition as never, handlers as never)
+    const object = { type: "object" }
+    const viewportMethods = Object.fromEntries(
+      ["viewportState", "viewportFrame", "viewportInput", "panelBundle"].map((name) => [
+        name,
+        { input: object, output: object },
+      ]),
+    )
+    const definition = { ...rpc.definition, methods: { ...rpc.definition.methods, ...viewportMethods } }
+    const registration = await ctx.rpc.register(definition as never, handlers as never)
     registrations.push(registration)
     disconnect = rpc.connect(registration as never)
     registrations.push(
