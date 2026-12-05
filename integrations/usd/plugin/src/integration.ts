@@ -95,7 +95,12 @@ function bounded(text: string) {
 
 const json = (value: unknown) => bounded(JSON.stringify(value))
 
+const MAX_SNAPSHOT_BASE64 = 16 * 1024 * 1024
+
 function saveSnapshotFile(base64Png: string, sessionID: string): string {
+  if (base64Png.length > MAX_SNAPSHOT_BASE64) {
+    throw new Error("USD snapshot exceeds maximum allowed size")
+  }
   const dir = join(tmpdir(), "opencode-usd-snapshots")
   mkdirSync(dir, { recursive: true })
   const safeSession = sessionID.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 32)
@@ -155,11 +160,11 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     const payload = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>
     const target = resolveViewportEndpoint(payload.sessionID)
     if (!target) return { status: "unavailable" }
-    const { sessionID: _sid, integration: _int, ...params } = payload
+    const { sessionID: _sid, integration: _int, script_handle: _sh, ...params } = payload
     return await requestHost(
       target.endpoint,
       method,
-      { script_handle: target.scriptHandle, ...params },
+      { ...params, script_handle: target.scriptHandle },
       { timeoutMs: 10_000 },
     )
   }
@@ -278,12 +283,15 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     },
 
     async usd_save(_args, context) {
+      await assert(context, PERMISSIONS.apply, ["Save USD stage"])
       return json(await call(context, "save", {}))
     },
 
     async usd_viewport(args, context) {
       const action = typeof args.action === "string" ? args.action : "snapshot"
       if (action === "open_scene") {
+        const target = typeof args.path === "string" && args.path ? args.path : "Open USD scene"
+        await assert(context, PERMISSIONS.apply, [target])
         return json(await call(context, "open_scene", { path: args.path }))
       }
       if (action === "reload") {
