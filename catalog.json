@@ -125,6 +125,24 @@
       "docs": "https://github.com/NeuralNomadsAI/opencode-integrations/blob/main/integrations/resolve/plugin/README.md",
       "status": "preview",
       "sources": { "git": ["github:NeuralNomadsAI/opencode-integrations#main::path:integrations/resolve/plugin"] }
+    },
+    {
+      "id": "usd",
+      "package": "@neuralnomads/opencode-usd",
+      "range": "^0.1",
+      "displayName": "OpenCode for USD RTX",
+      "family": "native",
+      "plugin": "neuralnomads.usd",
+      "rpc": "neuralnomads.usd",
+      "summary": {
+        "en": "Read, edit and inspect OpenUSD scenes with a live native RTX 2.0 viewport (ovstage + ovrtx): typed scene edits with undo, raycast picking, camera framing and render controls.",
+        "fr": "Lire, modifier et inspecter des scènes OpenUSD avec un viewport RTX 2.0 natif en direct (ovstage + ovrtx) : éditions typées avec annulation, pick par lancer de rayons, cadrage caméra et réglages de rendu."
+      },
+      "app": { "name": "USD RTX", "versions": ">=0.1.0" },
+      "host": { "protocol": 1, "range": "^0.1.0" },
+      "docs": "https://github.com/NeuralNomadsAI/opencode-integrations/blob/main/integrations/usd/plugin/README.md",
+      "status": "preview",
+      "sources": { "git": ["github:NeuralNomadsAI/opencode-integrations#main::path:integrations/usd/plugin"] }
     }
   ]
 }

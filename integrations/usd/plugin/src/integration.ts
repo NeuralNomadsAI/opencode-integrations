@@ -156,7 +156,10 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     return bound ? { endpoint: bound.endpoint, scriptHandle: bound.scriptHandle } : null
   }
 
-  const callViewport = async (method: "context" | "viewport_frame" | "viewport_input", input: unknown) => {
+  const callViewport = async (
+    method: "context" | "viewport_frame" | "viewport_input" | "viewport_settings" | "focus",
+    input: unknown,
+  ) => {
     const payload = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>
     const target = resolveViewportEndpoint(payload.sessionID)
     if (!target) return { status: "unavailable" }
@@ -186,7 +189,18 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     },
     viewportState: (input) => callViewport("context", input),
     viewportFrame: (input) => callViewport("viewport_frame", input),
-    viewportInput: (input) => callViewport("viewport_input", input),
+    viewportInput: (input) => {
+      const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
+      if (rec.kind === "settings") {
+        const { kind: _k, ...rest } = rec
+        return callViewport("viewport_settings", rest)
+      }
+      if (rec.kind === "focus") {
+        const { kind: _k, ...rest } = rec
+        return callViewport("focus", rest)
+      }
+      return callViewport("viewport_input", input)
+    },
     panelBundle: async () => readPanelBundle(),
   }
 
@@ -248,7 +262,12 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     },
 
     async usd_context(_args, context) {
-      return json(await call(context, "context", {}))
+      const out = (await call(context, "context", {})) as Record<string, unknown>
+      if (out && typeof out === "object" && ("direct_stream" in out || "direct_shm" in out)) {
+        const { direct_stream: _ds, direct_shm: _shm, ...safe } = out
+        return json(safe)
+      }
+      return json(out)
     },
 
     async usd_tree(args, context) {

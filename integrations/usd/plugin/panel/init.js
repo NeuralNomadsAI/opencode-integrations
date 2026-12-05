@@ -1,5 +1,5 @@
 // MIT License — Copyright (c) 2026 NeuralNomadsAI
-// USD RTX: responsive right-panel & floating-window PsychoScript UI for @neuralnomads/opencode-usd.
+// USD RTX: native direct-SHM viewport, full 3D navigation, render settings, and USD tree.
 const ui = require("@rune/ui")
 const codenomad = require("@codenomad")
 
@@ -7,14 +7,14 @@ const INTEGRATION = "usd"
 
 let ctx = codenomad.context()
 let state = null
+let directActive = false
 let tree = []
+let settingsOpen = false
 let inspectorOpen = false
 let selectedPrim = null
 let refreshing = false
 let dragging = false
-let pendingDx = 0
-let pendingDy = 0
-let sendingDrag = false
+let dragMode = "orbit"
 
 function compact(children) {
   return Array.isArray(children) ? children.filter((c) => c != null && c !== false) : []
@@ -28,22 +28,26 @@ function label(en, fr) {
   return isFr() ? fr : en
 }
 
-async function refreshAll() {
+async function connectState(includeTree) {
   if (refreshing || !codenomad.viewport) return
   refreshing = true
   try {
     const next = await codenomad.viewport.state({
       integration: INTEGRATION,
-      include_tree: true,
+      include_tree: !!includeTree,
     })
     if (next && next.status !== "unavailable") {
       state = next
+      directActive = !!(next.direct_stream || next.direct_shm)
       if (Array.isArray(next.tree)) {
         tree = next.tree
       }
-      await codenomad.viewport.frame({ integration: INTEGRATION })
+      if (!directActive) {
+        await codenomad.viewport.frame({ integration: INTEGRATION })
+      }
     } else {
       state = null
+      directActive = false
     }
   } catch (_) {
     // Keep last known state on transient hiccup.
@@ -52,35 +56,24 @@ async function refreshAll() {
   }
 }
 
-async function sendInput(payload, refreshState) {
+async function sendInput(payload, wantRemoteState) {
   if (!codenomad.viewport) return
   try {
     const res = await codenomad.viewport.input(Object.assign({ integration: INTEGRATION }, payload))
+    if (res?.direct) {
+      // Direct native binary stream pushes frames and state asynchronously with zero HTTP overhead.
+      directActive = true
+      return
+    }
     if (res && res.status !== "unavailable") {
-      if (refreshState) {
-        await refreshAll()
+      if (wantRemoteState) {
+        await connectState(inspectorOpen)
       } else {
         await codenomad.viewport.frame({ integration: INTEGRATION })
       }
     }
   } catch (_) {
-    // Ignore transient input errors while host reloads.
-  }
-}
-
-async function flushDrag() {
-  if (sendingDrag) return
-  sendingDrag = true
-  try {
-    while (pendingDx !== 0 || pendingDy !== 0) {
-      const dx = pendingDx
-      const dy = pendingDy
-      pendingDx = 0
-      pendingDy = 0
-      await sendInput({ kind: "orbit", dx, dy }, false)
-    }
-  } finally {
-    sendingDrag = false
+    // Ignore transient errors while host reloads.
   }
 }
 
@@ -88,19 +81,20 @@ function handleDrag(ev) {
   if (!ev) return
   if (ev.phase === "down") {
     dragging = true
-    pendingDx = 0
-    pendingDy = 0
+    dragMode = ev.button === "right" || ev.button === "middle" || ev.shift ? "pan" : "orbit"
     return
   }
   if (ev.phase === "move" && dragging) {
-    pendingDx += Number(ev.dx || 0)
-    pendingDy += Number(ev.dy || 0)
-    void flushDrag()
+    const dx = Number(ev.dx || 0)
+    const dy = Number(ev.dy || 0)
+    if (dx !== 0 || dy !== 0) {
+      const kind = ev.button === "right" || ev.button === "middle" || ev.shift ? "pan" : dragMode
+      void sendInput({ kind, dx, dy }, false)
+    }
     return
   }
   if (ev.phase === "up") {
     dragging = false
-    void refreshAll()
   }
 }
 
@@ -108,7 +102,7 @@ function handleZoom(ev) {
   if (!ev) return
   const factor = Number(ev.factor || 1)
   if (Number.isFinite(factor) && factor > 0) {
-    void sendInput({ kind: "zoom", factor }, true)
+    void sendInput({ kind: "zoom", factor }, false)
   }
 }
 
@@ -125,30 +119,44 @@ codenomad.contextChanged.Connect((next) => {
   const prevSession = ctx?.sessionId
   ctx = next || ctx
   if (ctx.sessionId !== prevSession) {
-    void refreshAll()
+    void connectState(inspectorOpen)
   }
 })
 
 if (codenomad.viewport?.changed) {
   codenomad.viewport.changed.Connect((ev) => {
-    if (!ev?.integration || ev.integration === INTEGRATION) {
-      void refreshAll()
+    if (ev?.integration && ev.integration !== INTEGRATION) return
+    if (ev?.state && typeof ev.state === "object") {
+      const prevRev = state?.revision
+      state = ev.state
+      directActive = true
+      if (inspectorOpen && prevRev !== state.revision) {
+        void connectState(true)
+      }
+      return
     }
+    void connectState(inspectorOpen)
   })
 }
 
-void refreshAll()
+void connectState(false)
 
-function renderControls(s, wide) {
+function updateSettings(patch) {
+  void sendInput(Object.assign({ kind: "settings" }, patch), true)
+}
+
+function renderToolbar(s, wide) {
   const isAgent = s?.camera_mode !== "user"
-  const isPt = !!(s?.settings && s.settings.render_mode === "PathTracing")
   const studio = !!s?.settings?.studio_light
   const canUndo = !!(s && s.undo_depth > 0)
   const canRedo = !!(s && s.redo_depth > 0)
   const canBefore = !!s?.has_before_frame
   const pickedPath = s?.picked?.hit && s.picked.prim_path ? s.picked.prim_path : null
+  const w = s?.settings?.width || 1280
+  const h = s?.settings?.height || 720
+  const acc = s?.accumulated_frames ? ` · ${s.accumulated_frames} spp` : ""
   const statusLine = s
-    ? `${s.document || "scene.usda"}${s.unsaved ? "*" : ""} · rev ${s.revision || 0} · ${(s.last_render_ms || 0).toFixed(1)} ms`
+    ? `${s.document || "scene.usda"}${s.unsaved ? "*" : ""} · rev ${s.revision || 0} · ${w}×${h} · ${(s.last_render_ms || 0).toFixed(1)} ms${acc}`
     : label("Waiting for usd-previs host…", "En attente d'un hôte usd-previs…")
 
   const primaryButtons = [
@@ -169,31 +177,35 @@ function renderControls(s, wide) {
       onPress: () => void sendInput({ kind: "redo" }, true),
     }),
   ]
+  const mode = s?.settings?.render_mode || "RealTimePathTracing"
+  const modeLabel = mode === "PathTracing" ? "PT" : mode === "MinimalRendering" ? "Min" : "RTX2"
+  const nextMode =
+    mode === "RealTimePathTracing" ? "PathTracing" : mode === "PathTracing" ? "MinimalRendering" : "RealTimePathTracing"
   const secondaryButtons = [
-    ui.button(isPt ? "PT" : "RTPT", {
+    ui.button(modeLabel, {
       disabled: !s,
-      onPress: () =>
-        void sendInput(
-          {
-            kind: "settings",
-            render_mode: isPt ? "RealTimePathTracing" : "PathTracing",
-          },
-          true,
-        ),
+      onPress: () => updateSettings({ render_mode: nextMode }),
     }),
-    ui.button("Studio", {
+    ui.button(studio ? "Studio ✓" : "Studio", {
       disabled: !s,
-      onPress: () => void sendInput({ kind: "settings", studio_light: !studio }, true),
+      onPress: () => updateSettings({ studio_light: !studio }),
     }),
-    ui.button("USD", {
+    ui.button(settingsOpen ? label("Render ✓", "Rendu ✓") : label("Render", "Rendu"), {
+      disabled: !s,
+      onPress: () => {
+        settingsOpen = !settingsOpen
+      },
+    }),
+    ui.button(inspectorOpen ? "USD ✓" : "USD", {
+      disabled: !s,
       onPress: () => {
         inspectorOpen = !inspectorOpen
-        if (inspectorOpen) void refreshAll()
+        if (inspectorOpen) void connectState(true)
       },
     }),
     ui.button("↻", {
-      label: label("Refresh viewport", "Actualiser la vue"),
-      onPress: () => void refreshAll(),
+      label: label("Reconnect viewport", "Reconnecter la vue"),
+      onPress: () => void connectState(inspectorOpen),
     }),
   ]
 
@@ -212,6 +224,109 @@ function renderControls(s, wide) {
       pickedPath ? ui.text(`${label("Picked", "Sélection")}: ${pickedPath}`) : null,
     ]),
   )
+}
+
+function renderSettingsPanel(s) {
+  if (!settingsOpen || !s?.settings) return null
+  const cfg = s.settings
+  const mode = cfg.render_mode || "RealTimePathTracing"
+  const dlss = (cfg.dlss_mode || "auto").toLowerCase()
+  const ev = Number(cfg.exposure || 0)
+  const focal = Math.round(Number(s.camera?.focal_length_mm || 35))
+  const maxSpp = Number(cfg.max_samples || 16)
+  const denoiser = cfg.denoiser !== false
+  const tc = Math.round(Number(cfg.time_code || 0))
+  const tStart = Math.round(Number(cfg.start_time_code || 0))
+  const tEnd = Math.round(Number(cfg.end_time_code || 0))
+
+  const rows = [
+    ui.text(label("Render & Camera Settings", "Réglages Rendu & Caméra")),
+    ui.row({ gap: 4 }, [
+      ui.text(label("Engine:", "Moteur :")),
+      ui.button(mode === "RealTimePathTracing" ? "RTX 2.0 ✓" : "RTX 2.0", {
+        onPress: () => updateSettings({ render_mode: "RealTimePathTracing" }),
+      }),
+      ui.button(mode === "PathTracing" ? "PathTracing ✓" : "PathTracing", {
+        onPress: () => updateSettings({ render_mode: "PathTracing" }),
+      }),
+      ui.button(mode === "MinimalRendering" ? "Minimal ✓" : "Minimal", {
+        onPress: () => updateSettings({ render_mode: "MinimalRendering" }),
+      }),
+    ]),
+    ui.row({ gap: 4 }, [
+      ui.text("DLSS :"),
+      ...[
+        ["auto", "Auto"],
+        ["performance", "Perf"],
+        ["balanced", "Bal"],
+        ["quality", "Qual"],
+      ].map(([id, caption]) =>
+        ui.button(dlss === id ? `${caption} ✓` : caption, {
+          onPress: () => updateSettings({ dlss_mode: id }),
+        }),
+      ),
+      ui.button(denoiser ? label("Denoiser ✓", "Débruiteur ✓") : label("Denoiser Off", "Débruiteur Off"), {
+        onPress: () => updateSettings({ denoiser: !denoiser }),
+      }),
+    ]),
+    ui.row({ gap: 4 }, [
+      ui.text(label("Res:", "Rés. :")),
+      ui.button(cfg.width === 960 ? "540p ✓" : "540p", {
+        onPress: () => updateSettings({ width: 960, height: 540 }),
+      }),
+      ui.button(cfg.width === 1280 ? "720p ✓" : "720p", {
+        onPress: () => updateSettings({ width: 1280, height: 720 }),
+      }),
+      ui.button(cfg.width === 1920 ? "1080p ✓" : "1080p", {
+        onPress: () => updateSettings({ width: 1920, height: 1080 }),
+      }),
+    ]),
+    ui.row({ gap: 4 }, [
+      ui.text(`${label("Exposure", "Exposition")}: ${ev >= 0 ? "+" : ""}${ev.toFixed(1)} EV`),
+      ui.button("-0.5", { onPress: () => updateSettings({ exposure: Math.round((ev - 0.5) * 10) / 10 }) }),
+      ui.button("0", { onPress: () => updateSettings({ exposure: 0 }) }),
+      ui.button("+0.5", { onPress: () => updateSettings({ exposure: Math.round((ev + 0.5) * 10) / 10 }) }),
+    ]),
+    ui.row({ gap: 4 }, [
+      ui.text(`${label("Lens", "Focale")}: ${focal} mm`),
+      ...[24, 35, 50, 85].map((mm) =>
+        ui.button(focal === mm ? `${mm} ✓` : `${mm}`, {
+          onPress: () => updateSettings({ focal_length_mm: mm }),
+        }),
+      ),
+    ]),
+    ui.row({ gap: 4 }, [
+      ui.text(`${label("Samples", "Passes")}: ${maxSpp}`),
+      ...[4, 16, 32, 64].map((spp) =>
+        ui.button(maxSpp === spp ? `${spp} ✓` : `${spp}`, {
+          onPress: () => updateSettings({ max_samples: spp }),
+        }),
+      ),
+    ]),
+    ui.row({ gap: 4 }, [
+      ui.text(label("Camera:", "Caméra :")),
+      ...["reset", "hero", "iso", "front", "top"].map((preset) =>
+        ui.button(preset[0].toUpperCase() + preset.slice(1), {
+          onPress: () => void sendInput({ kind: "camera_preset", preset }, true),
+        }),
+      ),
+    ]),
+  ]
+
+  if (tEnd > tStart) {
+    const clampT = (v) => Math.max(tStart, Math.min(tEnd, v))
+    rows.push(
+      ui.row({ gap: 4 }, [
+        ui.text(`Frame ${tc}/${tEnd}`),
+        ui.button("-5", { onPress: () => void sendInput({ kind: "set_time", time_code: clampT(tc - 5) }, true) }),
+        ui.button("-1", { onPress: () => void sendInput({ kind: "set_time", time_code: clampT(tc - 1) }, true) }),
+        ui.button("+1", { onPress: () => void sendInput({ kind: "set_time", time_code: clampT(tc + 1) }, true) }),
+        ui.button("+5", { onPress: () => void sendInput({ kind: "set_time", time_code: clampT(tc + 5) }, true) }),
+      ]),
+    )
+  }
+
+  return ui.col({ gap: 6, pad: 8 }, rows)
 }
 
 function renderInspector() {
@@ -248,11 +363,13 @@ function renderInspector() {
 module.exports = {
   render() {
     const wide = !!(ctx && (ctx.wide || ctx.layout === "floating"))
+    const aspect =
+      state?.settings?.width && state?.settings?.height ? state.settings.width / state.settings.height : 16 / 9
     const viewport = ui.viewport(
       {
         integration: INTEGRATION,
         label: "USD RTX",
-        aspect: 16 / 9,
+        aspect,
         onDrag: handleDrag,
         onZoom: handleZoom,
         onPress: handlePick,
@@ -267,15 +384,16 @@ module.exports = {
             ),
           ),
           ui.button(label("Refresh", "Actualiser"), {
-            onPress: () => void refreshAll(),
+            onPress: () => void connectState(inspectorOpen),
           }),
         ]),
       ],
     )
 
-    const main = ui.col({ grow: 1, gap: 4 }, [viewport, renderControls(state, wide)])
-    const inspector = renderInspector()
-    if (!inspector) return main
-    return wide ? ui.row({ gap: 8 }, [main, inspector]) : ui.col({ gap: 4 }, [main, inspector])
+    const sidebars = compact([renderSettingsPanel(state), renderInspector()])
+    const main = ui.col({ grow: 1, gap: 4 }, [viewport, renderToolbar(state, wide)])
+    if (!sidebars.length) return main
+    const drawer = ui.col({ gap: 6 }, sidebars)
+    return wide ? ui.row({ gap: 8 }, [main, drawer]) : ui.col({ gap: 4 }, [main, drawer])
   },
 }

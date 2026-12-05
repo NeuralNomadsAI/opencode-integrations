@@ -1,0 +1,142 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    endTimeCode = 60
+    framesPerSecond = 24
+    metersPerUnit = 1
+    startTimeCode = 0
+    timeCodesPerSecond = 24
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Scope "Set"
+    {
+        def Mesh "StudioFloor"
+        {
+            float3[] extent = [(-12, 0, -12), (12, 0, 12)]
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(-12, 0, -12), (-12, 0, 12), (12, 0, 12), (12, 0, -12)]
+            normal3f[] normals = [(0, 1, 0), (0, 1, 0), (0, 1, 0), (0, 1, 0)] (
+                interpolation = "vertex"
+            )
+            rel material:binding = </World/Looks/FloorMat>
+        }
+
+        def Cube "HeroMonolith"
+        {
+            double size = 1.0
+            double3 xformOp:scale = (1.2, 2.4, 0.7)
+            double3 xformOp:translate = (0, 1.2, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            rel material:binding = </World/Looks/SlateMat>
+        }
+
+        def Sphere "AccentOrb"
+        {
+            double radius = 0.55
+            double3 xformOp:translate.timeSamples = {
+                0: (1.9, 0.55, 0.8),
+                30: (1.9, 1.65, -0.8),
+                60: (1.9, 0.55, 0.8),
+            }
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            rel material:binding = </World/Looks/AmberMat>
+        }
+
+        def Cylinder "PropColumn"
+        {
+            uniform token axis = "Y"
+            double height = 1.6
+            double radius = 0.45
+            double3 xformOp:translate = (-1.8, 0.8, -0.7)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            rel material:binding = </World/Looks/TealMat>
+        }
+    }
+
+    def Scope "Lights"
+    {
+        def DomeLight "SkyDome"
+        {
+            float inputs:intensity = 900
+            color3f inputs:color = (0.85, 0.90, 0.98)
+        }
+
+        def DistantLight "KeySun"
+        {
+            float inputs:angle = 2.5
+            float inputs:intensity = 2800
+            color3f inputs:color = (1.0, 0.95, 0.88)
+            float3 xformOp:rotateXYZ = (-42, 32, 0)
+            uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+        }
+
+        def RectLight "RimLight"
+        {
+            float inputs:width = 3.0
+            float inputs:height = 2.0
+            float inputs:intensity = 2200
+            color3f inputs:color = (0.40, 0.72, 1.0)
+            double3 xformOp:translate = (-3.2, 3.8, -3.5)
+            float3 xformOp:rotateXYZ = (-35, 145, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+        }
+    }
+
+    def Scope "Looks"
+    {
+        def Material "FloorMat"
+        {
+            token outputs:surface.connect = </World/Looks/FloorMat/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.18, 0.19, 0.21)
+                float inputs:roughness = 0.45
+                token outputs:surface
+            }
+        }
+
+        def Material "SlateMat"
+        {
+            token outputs:surface.connect = </World/Looks/SlateMat/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.72, 0.75, 0.8)
+                float inputs:metallic = 0.15
+                float inputs:roughness = 0.28
+                token outputs:surface
+            }
+        }
+
+        def Material "AmberMat"
+        {
+            token outputs:surface.connect = </World/Looks/AmberMat/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.95, 0.55, 0.12)
+                float inputs:metallic = 0.75
+                float inputs:roughness = 0.2
+                token outputs:surface
+            }
+        }
+
+        def Material "TealMat"
+        {
+            token outputs:surface.connect = </World/Looks/TealMat/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.14, 0.62, 0.65)
+                float inputs:metallic = 0.1
+                float inputs:roughness = 0.35
+                token outputs:surface
+            }
+        }
+    }
+}
