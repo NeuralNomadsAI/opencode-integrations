@@ -1,8 +1,8 @@
 [package]
 name = "usd-previs"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
-description = "Zero-Python Rust OpenUSD RTX engine backed by NVIDIA ovstage and ovrtx (native SHM viewport + OpenCode Link)"
+description = "Zero-Python Rust OpenUSD RTX engine backed by NVIDIA ovstage and ovrtx (direct binary viewport + OpenCode Link)"
 
 [dependencies]
 anyhow = "1"

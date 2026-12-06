@@ -49,7 +49,90 @@ struct Cli {
     /// Run one-shot render diagnostic on main thread and exit
     #[arg(long)]
     self_test: bool,
+
+    /// Create a clean starter .usda file if --scene does not exist yet
+    #[arg(long)]
+    create_if_missing: bool,
 }
+
+const STARTER_USDA: &str = r#"#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Scope "Lights"
+    {
+        def DistantLight "KeyLight"
+        {
+            float inputs:angle = 1.5
+            float inputs:intensity = 2500
+            float3 xformOp:rotateXYZ = (-42, 35, 0)
+            uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+        }
+
+        def DomeLight "EnvLight"
+        {
+            float inputs:intensity = 0.6
+        }
+    }
+
+    def Scope "Looks"
+    {
+        def Material "FloorMat"
+        {
+            token outputs:surface.connect = </World/Looks/FloorMat/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.18, 0.2, 0.23)
+                float inputs:roughness = 0.72
+                token outputs:surface
+            }
+        }
+
+        def Material "HeroMat"
+        {
+            token outputs:surface.connect = </World/Looks/HeroMat/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.82, 0.44, 0.18)
+                float inputs:metallic = 0.15
+                float inputs:roughness = 0.32
+                token outputs:surface
+            }
+        }
+    }
+
+    def Xform "Set"
+    {
+        def Cube "Ground" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Looks/FloorMat>
+            double size = 1
+            double3 xformOp:translate = (0, -0.05, 0)
+            float3 xformOp:scale = (20, 0.1, 20)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        }
+
+        def Sphere "HeroSphere" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Looks/HeroMat>
+            double radius = 0.65
+            double3 xformOp:translate = (0, 0.65, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+    }
+}
+"#;
 
 #[derive(Subcommand)]
 enum Cmd {
@@ -71,6 +154,16 @@ fn main() -> Result<()> {
     }
 
     let rt_paths = runtime::resolve_runtime(cli.runtime_dir.as_deref())?;
+    if cli.create_if_missing && !cli.scene.exists() {
+        if let Some(parent) = cli.scene.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("création du dossier {}", parent.display()))?;
+        }
+        std::fs::write(&cli.scene, STARTER_USDA)
+            .with_context(|| format!("création de la scène {}", cli.scene.display()))?;
+    }
     let scene_path = std::fs::canonicalize(&cli.scene)
         .with_context(|| format!("scène introuvable: {}", cli.scene.display()))?;
 
@@ -135,6 +228,7 @@ fn main() -> Result<()> {
                     events_tx.clone(),
                     link_port,
                     Some(direct_info.clone()),
+                    shutdown_tx.clone(),
                     shutdown_rx.clone(),
                 )
                 .await?;
@@ -204,10 +298,20 @@ fn main() -> Result<()> {
                     }
                 });
 
-                let _ = tokio::signal::ctrl_c().await;
+                let mut wait_shutdown = shutdown_rx.clone();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async {
+                        while wait_shutdown.changed().await.is_ok() {
+                            if *wait_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                    } => {}
+                }
                 println!("\nArrêt propre du moteur RTX...");
                 let _ = shutdown_tx.send(true);
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                tokio::time::sleep(Duration::from_millis(180)).await;
                 drop(watcher);
                 Ok(())
             })

@@ -19,8 +19,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 
 pub const HOST_PROTOCOL: u32 = 1;
-pub const HOST_VERSION: &str = "0.1.0";
-pub const APP_VERSION: &str = "0.1.0";
+pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RPC_ID: &str = "neuralnomads.usd";
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const RENEW_INTERVAL: Duration = Duration::from_secs(5);
@@ -93,7 +93,8 @@ pub fn host_capabilities() -> Value {
             "viewport_frame",
             "viewport_input",
             "open_scene",
-            "reload"
+            "reload",
+            "shutdown"
         ],
         "operations": [
             { "name": "prim.create", "undoable": true },
@@ -150,6 +151,7 @@ pub async fn start_link_server(
     events_tx: broadcast::Sender<HostEvent>,
     bind_port: u16,
     direct_stream: Option<DirectStreamInfo>,
+    shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<LinkInfo> {
     let listener = TcpListener::bind(("127.0.0.1", bind_port))
@@ -190,8 +192,9 @@ pub async fn start_link_server(
                     let tok = shared_token.clone();
                     let hnd = shared_handle.clone();
                     let ds = shared_stream.clone();
+                    let sd = shutdown_tx.clone();
                     tokio::spawn(async move {
-                        let _ = handle_connection(stream, eng, ev, tok, hnd, ds).await;
+                        let _ = handle_connection(stream, eng, ev, tok, hnd, ds, sd).await;
                     });
                 }
             }
@@ -208,6 +211,7 @@ async fn handle_connection(
     expected_token: Arc<String>,
     script_handle: Arc<String>,
     direct_stream: Arc<Option<DirectStreamInfo>>,
+    shutdown_tx: watch::Sender<bool>,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
@@ -253,6 +257,7 @@ async fn handle_connection(
         &events_tx,
         &script_handle,
         direct_stream.as_ref().as_ref(),
+        &shutdown_tx,
     )
     .await
     {
@@ -312,6 +317,7 @@ async fn dispatch_method(
     events_tx: &broadcast::Sender<HostEvent>,
     script_handle: &str,
     direct_stream: Option<&DirectStreamInfo>,
+    shutdown_tx: &watch::Sender<bool>,
 ) -> std::result::Result<Value, RpcErr> {
     match method {
         "hello" => {
@@ -794,6 +800,10 @@ async fn dispatch_method(
                 revision: snap.revision,
             });
             Ok(context_json(&snap, direct_stream))
+        }
+        "shutdown" => {
+            let _ = shutdown_tx.send(true);
+            Ok(json!({ "status": "stopping" }))
         }
         _ => Err(RpcErr::new("method_not_found", format!("Unknown host method: {method}"))),
     }

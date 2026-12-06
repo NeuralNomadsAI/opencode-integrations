@@ -1,9 +1,13 @@
 import assert from "node:assert/strict"
-import { existsSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { it } from "node:test"
 import { fileURLToPath } from "node:url"
 import { startFakeHost } from "../../../packages/testing/src/index.ts"
+import { defaultBinaryPath, defaultRuntimeDir, inspectHost, installHost } from "../plugin/src/host-install.ts"
 import { readPackage } from "../plugin/src/integration.ts"
+import { listProjectScenes } from "../plugin/src/launcher.ts"
 import { announcement, loadPlugin } from "./helpers.ts"
 
 // Minimal 1x1 PNG base64
@@ -191,5 +195,123 @@ it("drives camera, raycasts screen, applies transactional USD ops with undo, and
   } finally {
     await plugin.cleanup()
     await host.close()
+  }
+})
+
+it("installs usd-previs binary and NVIDIA runtime atomically and reports inspectHost", async () => {
+  const root = mkdtempSync(join(tmpdir(), "usd-install-test-"))
+  try {
+    const env = {
+      USD_PREVIS_DATA_DIR: root,
+      USD_PREVIS_RELEASE_BASE_URL: "https://example.test/releases/download",
+      PATH: "",
+    }
+    const marker = readPackage().opencodeIntegration
+
+    assert.deepEqual(inspectHost(env, "win32"), { kind: "not-found" })
+
+    const unsupported = await installHost(marker, "0.1.1", env, { platform: "darwin", arch: "arm64" })
+    assert.equal(unsupported.outcome, "refused")
+
+    const downloadedUrls: string[] = []
+    let runtimeCalled = false
+    const fakeBinary = Buffer.alloc(4096, 0x4d)
+    const installed = await installHost(marker, "0.1.1", env, {
+      platform: "win32",
+      arch: "x64",
+      fetch: (async (url: string | URL) => {
+        downloadedUrls.push(String(url))
+        return new Response(fakeBinary, { status: 200 })
+      }) as typeof globalThis.fetch,
+      runInstallRuntime: async (_bin, runtimeDir) => {
+        runtimeCalled = true
+        mkdirSync(join(runtimeDir, "ovstage", "bin"), { recursive: true })
+        mkdirSync(join(runtimeDir, "ovrtx", "bin", "library", "mdl", "Base"), { recursive: true })
+        mkdirSync(join(runtimeDir, "ovrtx", "bin", "cache", "shadercache", "vulkan", "gpu_foundation", "common"), {
+          recursive: true,
+        })
+        writeFileSync(join(runtimeDir, "ovrtx", "bin", "library", "mdl", "Base", "OmniPBR.mdl"), "")
+        writeFileSync(
+          join(runtimeDir, "ovrtx", "bin", "cache", "shadercache", "vulkan", "gpu_foundation", "common", "version"),
+          "1",
+        )
+      },
+    })
+
+    assert.equal(installed.outcome, "installed")
+    assert.equal(runtimeCalled, true)
+    assert.deepEqual(downloadedUrls, [
+      "https://example.test/releases/download/usd-v0.1.1/usd-previs-windows-x86_64.exe",
+    ])
+    assert.ok(existsSync(defaultBinaryPath(env, "win32")))
+    assert.ok(existsSync(defaultRuntimeDir(env, "win32")))
+    assert.deepEqual(inspectHost(env, "win32"), { kind: "found", version: "0.1.1" })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it("lists project USD scenes, attaches live offers, and stops hosts via shutdown RPC", async () => {
+  const project = mkdtempSync(join(tmpdir(), "usd-scenes-test-"))
+  let shutdownCalled = false
+  const host = await startFakeHost({
+    hostVersion: readPackage().version,
+    appVersion: readPackage().version,
+    capabilities: {
+      methods: ["hello", "context", "shutdown"],
+      operations: [],
+      undo: "transactional",
+      background: false,
+    },
+    methods: {
+      context: () => ({ document: "hero.usda", revision: 1, camera_mode: "agent" }),
+      shutdown: () => {
+        shutdownCalled = true
+        return { status: "stopping" }
+      },
+    },
+  })
+  const plugin = await loadPlugin()
+  try {
+    mkdirSync(join(project, "scenes"), { recursive: true })
+    mkdirSync(join(project, "node_modules", "ignored"), { recursive: true })
+    writeFileSync(join(project, "scenes", "hero.usda"), "#usda 1.0\n")
+    writeFileSync(join(project, "scenes", ".usd-previs-live.usda"), "#usda 1.0\n")
+    writeFileSync(join(project, "node_modules", "ignored", "skip.usda"), "#usda 1.0\n")
+
+    const scenes = listProjectScenes(project)
+    assert.deepEqual(
+      scenes.map((s) => s.label),
+      ["scenes/hero.usda"],
+    )
+
+    assert.deepEqual(await plugin.rpc("advertise", announcement(host.endpoint, host.scriptHandle)), {
+      outcome: "accepted",
+    })
+
+    const idle = (await plugin.rpc("viewportState", { sessionID: "ses_panel" })) as {
+      status: string
+      offers: Array<{ offerID: string; label: string }>
+    }
+    assert.equal(idle.status, "unavailable")
+    assert.equal(idle.offers.length, 1)
+
+    const attached = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_panel",
+      kind: "attach_offer",
+      offer_id: idle.offers[0]?.offerID,
+    })) as { document: string }
+    assert.equal(attached.document, "hero.usda")
+
+    const stopped = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_panel",
+      kind: "stop",
+    })) as { status: string }
+    assert.equal(stopped.status, "unavailable")
+    assert.equal(shutdownCalled, true)
+  } finally {
+    await plugin.cleanup()
+    await host.close()
+    rmSync(project, { recursive: true, force: true })
   }
 })

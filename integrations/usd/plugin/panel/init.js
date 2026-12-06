@@ -7,6 +7,8 @@ const INTEGRATION = "usd"
 
 let ctx = codenomad.context()
 let state = null
+let launcher = { installed: true, starting: false, error: null, offers: [], scenes: [] }
+let launching = false
 let directActive = false
 let tree = []
 let settingsOpen = false
@@ -38,6 +40,7 @@ async function connectState(includeTree) {
     })
     if (next && next.status !== "unavailable") {
       state = next
+      launcher.error = null
       directActive = !!(next.direct_stream || next.direct_shm)
       if (Array.isArray(next.tree)) {
         tree = next.tree
@@ -48,6 +51,15 @@ async function connectState(includeTree) {
     } else {
       state = null
       directActive = false
+      if (next && typeof next === "object") {
+        launcher = {
+          installed: next.installed !== false,
+          starting: !!next.starting,
+          error: typeof next.error === "string" ? next.error : null,
+          offers: Array.isArray(next.offers) ? next.offers : [],
+          scenes: Array.isArray(next.scenes) ? next.scenes : [],
+        }
+      }
     }
   } catch (_) {
     // Keep last known state on transient hiccup.
@@ -145,6 +157,58 @@ function updateSettings(patch) {
   void sendInput(Object.assign({ kind: "settings" }, patch), true)
 }
 
+async function launchEngine(opts) {
+  if (launching || !codenomad.viewport) return
+  launching = true
+  launcher.error = null
+  try {
+    const res = await codenomad.viewport.input(Object.assign({ integration: INTEGRATION, kind: "launch" }, opts || {}))
+    if (res && res.status === "unavailable") {
+      launcher = {
+        installed: res.installed !== false,
+        starting: false,
+        error: typeof res.error === "string" ? res.error : label("Failed to start USD RTX.", "Échec du démarrage."),
+        offers: Array.isArray(res.offers) ? res.offers : [],
+        scenes: Array.isArray(res.scenes) ? res.scenes : [],
+      }
+      state = null
+      directActive = false
+    } else {
+      await connectState(inspectorOpen)
+    }
+  } catch (err) {
+    launcher.error = String(err?.message || err || label("Failed to start USD RTX.", "Échec du démarrage."))
+  } finally {
+    launching = false
+  }
+}
+
+async function attachOffer(offerId) {
+  if (!codenomad.viewport || !offerId) return
+  try {
+    await codenomad.viewport.input({ integration: INTEGRATION, kind: "attach_offer", offer_id: offerId })
+    await connectState(inspectorOpen)
+  } catch (_) {
+    // Ignore transient attach error.
+  }
+}
+
+async function stopEngine() {
+  if (!codenomad.viewport) return
+  try {
+    await codenomad.viewport.input({ integration: INTEGRATION, kind: "stop" })
+  } catch (_) {
+    // Ignore transient disconnect while process exits.
+  }
+  state = null
+  directActive = false
+  settingsOpen = false
+  inspectorOpen = false
+  selectedPrim = null
+  tree = []
+  await connectState(false)
+}
+
 function renderToolbar(s, wide) {
   const isAgent = s?.camera_mode !== "user"
   const studio = !!s?.settings?.studio_light
@@ -206,6 +270,10 @@ function renderToolbar(s, wide) {
     ui.button("↻", {
       label: label("Reconnect viewport", "Reconnecter la vue"),
       onPress: () => void connectState(inspectorOpen),
+    }),
+    ui.button(label("Stop", "Arrêter"), {
+      disabled: !s,
+      onPress: () => void stopEngine(),
     }),
   ]
 
@@ -360,6 +428,64 @@ function renderInspector() {
   )
 }
 
+function renderLauncher() {
+  const busy = launching || launcher.starting
+  const children = [ui.text(label("USD RTX", "USD RTX"))]
+
+  if (busy) {
+    children.push(ui.text(label("Starting USD RTX…", "Démarrage d'USD RTX…")))
+    return ui.col({ gap: 6, pad: 12 }, children)
+  }
+
+  if (launcher.offers.length > 0) {
+    for (const offer of launcher.offers.slice(0, 4)) {
+      children.push(
+        ui.button(`${label("Attach", "Attacher")} · ${offer.label}`, {
+          onPress: () => void attachOffer(offer.offerID),
+        }),
+      )
+    }
+  }
+
+  if (!launcher.installed) {
+    children.push(
+      ui.text(label("Install USD RTX in Settings → Integrations.", "Installez USD RTX dans Réglages → Intégrations.")),
+    )
+    children.push(
+      ui.button(label("Refresh", "Actualiser"), {
+        onPress: () => void connectState(false),
+      }),
+    )
+  } else {
+    children.push(
+      ui.row({ gap: 6 }, [
+        ui.button(label("New scene", "Nouvelle scène"), {
+          onPress: () => void launchEngine({ new_scene: true }),
+        }),
+        ui.button(label("Refresh", "Actualiser"), {
+          onPress: () => void connectState(false),
+        }),
+      ]),
+    )
+    if (launcher.scenes.length > 0) {
+      children.push(ui.text(label("Project scenes", "Scènes du projet")))
+      for (const scene of launcher.scenes.slice(0, 8)) {
+        children.push(
+          ui.button(scene.label, {
+            onPress: () => void launchEngine({ scene: scene.path }),
+          }),
+        )
+      }
+    }
+  }
+
+  if (launcher.error) {
+    children.push(ui.text(launcher.error))
+  }
+
+  return ui.col({ gap: 6, pad: 12 }, children)
+}
+
 module.exports = {
   render() {
     const wide = !!(ctx && (ctx.wide || ctx.layout === "floating"))
@@ -374,24 +500,11 @@ module.exports = {
         onZoom: handleZoom,
         onPress: handlePick,
       },
-      [
-        ui.col({ gap: 6, pad: 12 }, [
-          ui.text(label("USD RTX viewport", "Vue USD RTX")),
-          ui.text(
-            label(
-              "Start usd-previs and attach it to this conversation.",
-              "Lancez usd-previs et attachez-le à cette conversation.",
-            ),
-          ),
-          ui.button(label("Refresh", "Actualiser"), {
-            onPress: () => void connectState(inspectorOpen),
-          }),
-        ]),
-      ],
+      [renderLauncher()],
     )
 
     const sidebars = compact([renderSettingsPanel(state), renderInspector()])
-    const main = ui.col({ grow: 1, gap: 4 }, [viewport, renderToolbar(state, wide)])
+    const main = ui.col({ grow: 1, gap: 4 }, compact([viewport, state ? renderToolbar(state, wide) : null]))
     if (!sidebars.length) return main
     const drawer = ui.col({ gap: 6 }, sidebars)
     return wide ? ui.row({ gap: 8 }, [main, drawer]) : ui.col({ gap: 4 }, [main, drawer])

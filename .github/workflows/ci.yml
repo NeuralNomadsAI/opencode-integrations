@@ -156,6 +156,75 @@ jobs:
           "$GODOT_TEST_BIN" --headless --version
           node --test integrations/godot/test/godot.test.ts
 
+  usd-engine:
+    name: USD RTX engine build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            ovstage_url: https://github.com/NVIDIA-Omniverse/ovstage/releases/download/v0.4.0/ovstage%400.4.0.1794520352.987892c3.windows-x86_64.zip
+            ovrtx_url: https://github.com/NVIDIA-Omniverse/ovrtx/releases/download/v0.7.0/ovrtx%400.7.0.1794596436.0f2886e1.windows-x86_64.zip
+          - os: ubuntu-latest
+            ovstage_url: https://github.com/NVIDIA-Omniverse/ovstage/releases/download/v0.4.0/ovstage%400.4.0.1794520352.987892c3.manylinux_2_35_x86_64.zip
+            ovrtx_url: https://github.com/NVIDIA-Omniverse/ovrtx/releases/download/v0.7.0/ovrtx%400.7.0.1794596436.0f2886e1.manylinux_2_35_x86_64.zip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache NVIDIA ovstage/ovrtx SDK headers and static libs
+        id: usd-sdk-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/usd-sdk-0.4.0-0.7.0
+          key: usd-sdk-v1-${{ matrix.os }}-ovstage-0.4.0-ovrtx-0.7.0
+      - name: Download SDK headers and libs (Windows)
+        if: runner.os == 'Windows' && steps.usd-sdk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          OVSTAGE_URL: ${{ matrix.ovstage_url }}
+          OVRTX_URL: ${{ matrix.ovrtx_url }}
+        run: |
+          $sdk = Join-Path $HOME "usd-sdk-0.4.0-0.7.0"
+          New-Item -ItemType Directory -Force -Path (Join-Path $sdk "ovstage"), (Join-Path $sdk "ovrtx") | Out-Null
+          $sZip = Join-Path $env:RUNNER_TEMP "ovstage.zip"
+          $rZip = Join-Path $env:RUNNER_TEMP "ovrtx.zip"
+          curl.exe -fSL -o $sZip $env:OVSTAGE_URL
+          tar.exe -xf $sZip -C (Join-Path $sdk "ovstage") include lib
+          Remove-Item -Force $sZip
+          curl.exe -fSL -o $rZip $env:OVRTX_URL
+          tar.exe -xf $rZip -C (Join-Path $sdk "ovrtx") include lib
+          Remove-Item -Force $rZip
+      - name: Download SDK headers and libs (Linux)
+        if: runner.os == 'Linux' && steps.usd-sdk-cache.outputs.cache-hit != 'true'
+        env:
+          OVSTAGE_URL: ${{ matrix.ovstage_url }}
+          OVRTX_URL: ${{ matrix.ovrtx_url }}
+        run: |
+          sdk="$HOME/usd-sdk-0.4.0-0.7.0"
+          mkdir -p "$sdk/ovstage" "$sdk/ovrtx"
+          curl -fSL -o "$RUNNER_TEMP/ovstage.zip" "$OVSTAGE_URL"
+          unzip -q "$RUNNER_TEMP/ovstage.zip" 'include/*' 'lib/*' -d "$sdk/ovstage"
+          rm -f "$RUNNER_TEMP/ovstage.zip"
+          curl -fSL -o "$RUNNER_TEMP/ovrtx.zip" "$OVRTX_URL"
+          unzip -q "$RUNNER_TEMP/ovrtx.zip" 'include/*' 'lib/*' -d "$sdk/ovrtx"
+          rm -f "$RUNNER_TEMP/ovrtx.zip"
+      - name: Test and build usd-previs (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:USD_PREVIS_SDK_DIR = Join-Path $HOME "usd-sdk-0.4.0-0.7.0"
+          cargo test --manifest-path integrations/usd/engine/Cargo.toml
+          cargo build --release --manifest-path integrations/usd/engine/Cargo.toml
+      - name: Test and build usd-previs (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          export USD_PREVIS_SDK_DIR="$HOME/usd-sdk-0.4.0-0.7.0"
+          cargo test --manifest-path integrations/usd/engine/Cargo.toml
+          cargo build --release --manifest-path integrations/usd/engine/Cargo.toml
+
   trace-scan:
     name: Trace scan
     runs-on: ubuntu-latest
