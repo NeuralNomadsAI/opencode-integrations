@@ -1,0 +1,26 @@
+{
+  "name": "fyrox_inspect",
+  "domain": "tools",
+  "description": "Read a node's properties through Fyrox reflection: the whole node, or the property at path (dot-separated fields and [index], for example local_transform.position or scripts[0]). Returns the value's Rust type and its value as JSON (vectors as arrays, colors [r,g,b,a] 0-255, rotations {euler_deg}, handles \"index:generation\"), to depth levels (default 2).",
+  "kind": "host-backed",
+  "risk": "read",
+  "args": {
+    "node": {
+      "type": "string",
+      "required": true,
+      "description": "A node handle \"index:generation\" from fyrox_tree."
+    },
+    "path": {
+      "type": "string",
+      "description": "Property path; empty for the whole node."
+    },
+    "depth": {
+      "type": "integer",
+      "description": "Levels of nested fields, default 2."
+    }
+  },
+  "execution": {
+    "strategy": "host_method",
+    "method": "inspect"
+  }
+}

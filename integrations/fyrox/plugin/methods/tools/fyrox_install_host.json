@@ -1,0 +1,16 @@
+{
+  "name": "fyrox_install_host",
+  "domain": "tools",
+  "description": "Install or update OpenCode Link (the version of this plugin) in a Fyrox game project: the crates opencode/fyrox and opencode/link, a dependency of its editor crate and one line in editor/src/main.rs. The project's own Fyrox builds it. Asks permission; rebuild and restart that project's editor afterwards.",
+  "kind": "hostless",
+  "risk": "write",
+  "args": {
+    "project": {
+      "type": "string",
+      "description": "A Fyrox game project folder (with editor/Cargo.toml), absolute or relative to the conversation's folder; by default the conversation's folder."
+    }
+  },
+  "execution": {
+    "strategy": "plugin"
+  }
+}

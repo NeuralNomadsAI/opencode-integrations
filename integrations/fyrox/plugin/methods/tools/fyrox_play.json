@@ -1,0 +1,17 @@
+{
+  "name": "fyrox_play",
+  "domain": "tools",
+  "description": "Build and run the game in its own process with the current scene (play), or stop it (stop).",
+  "kind": "host-backed",
+  "risk": "write",
+  "args": {
+    "action": {
+      "type": "string",
+      "description": "play (default) or stop."
+    }
+  },
+  "execution": {
+    "strategy": "host_method",
+    "method": "play"
+  }
+}

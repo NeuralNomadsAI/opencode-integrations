@@ -1,0 +1,23 @@
+{
+  "name": "fyrox_reparent",
+  "domain": "tools",
+  "description": "Move a node under another parent, as one undo step.",
+  "kind": "host-backed",
+  "risk": "write",
+  "args": {
+    "node": {
+      "type": "string",
+      "required": true,
+      "description": "A node handle \"index:generation\" from fyrox_tree."
+    },
+    "parent": {
+      "type": "string",
+      "required": true,
+      "description": "The new parent's handle."
+    }
+  },
+  "execution": {
+    "strategy": "host_method",
+    "method": "reparent"
+  }
+}

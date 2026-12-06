@@ -1,0 +1,17 @@
+{
+  "name": "fyrox_undo",
+  "domain": "tools",
+  "description": "Undo the editor's last command in the current scene, or redo it.",
+  "kind": "host-backed",
+  "risk": "write",
+  "args": {
+    "redo": {
+      "type": "boolean",
+      "description": "Redo instead of undo."
+    }
+  },
+  "execution": {
+    "strategy": "host_method",
+    "method": "undo"
+  }
+}

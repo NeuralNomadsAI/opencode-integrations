@@ -1,0 +1,17 @@
+{
+  "name": "fyrox_save",
+  "domain": "tools",
+  "description": "Save the current scene to its file, or to path (relative to the project).",
+  "kind": "host-backed",
+  "risk": "write",
+  "args": {
+    "path": {
+      "type": "string",
+      "description": "Scene file for a new scene, for example data/level.rgs."
+    }
+  },
+  "execution": {
+    "strategy": "host_method",
+    "method": "save"
+  }
+}

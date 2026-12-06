@@ -1,0 +1,12 @@
+{
+  "name": "fyrox_context",
+  "domain": "tools",
+  "description": "Read the attached Fyrox editor: project folder, open scene file and whether it has unsaved changes, editor mode (edit, build, play), revision, selected nodes, undo depth and the open scenes.",
+  "kind": "host-backed",
+  "risk": "read",
+  "args": {},
+  "execution": {
+    "strategy": "host_method",
+    "method": "context"
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "name": "fyrox_set",
+  "domain": "tools",
+  "description": "Set one property of a node through reflection, as one undo step in the editor: path as fyrox_inspect shows it, value as JSON in the same shape (an object sets only the fields it names). The answer reads the value back from the scene.",
+  "kind": "host-backed",
+  "risk": "write",
+  "args": {
+    "node": {
+      "type": "string",
+      "required": true,
+      "description": "A node handle \"index:generation\" from fyrox_tree."
+    },
+    "path": {
+      "type": "string",
+      "required": true,
+      "description": "Property path, for example local_transform.position."
+    },
+    "value": {
+      "type": "any",
+      "required": true,
+      "description": "The new value as JSON."
+    },
+    "if_revision": {
+      "type": "integer",
+      "description": "Refuse if the scene changed since this revision."
+    }
+  },
+  "execution": {
+    "strategy": "host_method",
+    "method": "set"
+  }
+}
