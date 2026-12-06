@@ -2,8 +2,15 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const OVSTAGE_WIN_URL: &str = "https://github.com/NVIDIA-Omniverse/ovstage/releases/download/v0.4.0/ovstage%400.4.0.1794520352.987892c3.windows-x86_64.zip";
-const OVRTX_WIN_URL: &str = "https://github.com/NVIDIA-Omniverse/ovrtx/releases/download/v0.7.0/ovrtx%400.7.0.1794596436.0f2886e1.windows-x86_64.zip";
+#[cfg(target_os = "windows")]
+const OVSTAGE_URL: &str = "https://github.com/NVIDIA-Omniverse/ovstage/releases/download/v0.4.0/ovstage%400.4.0.1794520352.987892c3.windows-x86_64.zip";
+#[cfg(target_os = "windows")]
+const OVRTX_URL: &str = "https://github.com/NVIDIA-Omniverse/ovrtx/releases/download/v0.7.0/ovrtx%400.7.0.1794596436.0f2886e1.windows-x86_64.zip";
+
+#[cfg(not(target_os = "windows"))]
+const OVSTAGE_URL: &str = "https://github.com/NVIDIA-Omniverse/ovstage/releases/download/v0.4.0/ovstage%400.4.0.1794520352.987892c3.manylinux_2_35_x86_64.zip";
+#[cfg(not(target_os = "windows"))]
+const OVRTX_URL: &str = "https://github.com/NVIDIA-Omniverse/ovrtx/releases/download/v0.7.0/ovrtx%400.7.0.1794596436.0f2886e1.manylinux_2_35_x86_64.zip";
 
 pub struct RuntimePaths {
     pub ovrtx: PathBuf,
@@ -11,10 +18,49 @@ pub struct RuntimePaths {
 }
 
 pub fn default_runtime_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(local).join("usd-previs").join("runtime")
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        return PathBuf::from(local).join("usd-previs").join("runtime");
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("usd-previs").join("runtime");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("usd-previs")
+            .join("runtime");
+    }
+    PathBuf::from(".usd-previs-runtime")
+}
+
+fn has_valid_runtime(root: &Path) -> Option<RuntimePaths> {
+    let ovrtx = root.join("ovrtx").join("bin");
+    let ovstage = root.join("ovstage").join("bin");
+    let has_shaders = ovrtx
+        .join("cache")
+        .join("shadercache")
+        .join("vulkan")
+        .join("gpu_foundation")
+        .join("common")
+        .join("version")
+        .exists();
+    let has_mdl = ovrtx
+        .join("library")
+        .join("mdl")
+        .join("Base")
+        .join("OmniPBR.mdl")
+        .exists();
+    if ovrtx.exists() && ovstage.exists() && has_shaders && has_mdl {
+        Some(RuntimePaths { ovrtx, ovstage })
     } else {
-        PathBuf::from(".usd-previs-runtime")
+        None
     }
 }
 
@@ -23,30 +69,16 @@ pub fn resolve_runtime(explicit: Option<&Path>) -> Result<RuntimePaths> {
     if let Some(dir) = explicit {
         candidates.push(dir.to_path_buf());
     }
-    if let Ok(env_dir) = std::env::var("USD_PREVIS_RUNTIME_DIR") {
+    if let Ok(env_dir) = std::env::var("USD_PREVIS_RUNTIME_DIR")
+        && !env_dir.is_empty()
+    {
         candidates.push(PathBuf::from(env_dir));
     }
     candidates.push(default_runtime_dir());
 
     for root in candidates {
-        let ovrtx = root.join("ovrtx").join("bin");
-        let ovstage = root.join("ovstage").join("bin");
-        let has_shaders = ovrtx
-            .join("cache")
-            .join("shadercache")
-            .join("vulkan")
-            .join("gpu_foundation")
-            .join("common")
-            .join("version")
-            .exists();
-        let has_mdl = ovrtx
-            .join("library")
-            .join("mdl")
-            .join("Base")
-            .join("OmniPBR.mdl")
-            .exists();
-        if ovrtx.exists() && ovstage.exists() && has_shaders && has_mdl {
-            return Ok(RuntimePaths { ovrtx, ovstage });
+        if let Some(paths) = has_valid_runtime(&root) {
+            return Ok(paths);
         }
     }
 
@@ -64,22 +96,21 @@ pub fn install_runtime(dest: &Path) -> Result<RuntimePaths> {
 
     if !ovstage_dir.join("bin").exists() {
         let zip = dest.join("ovstage-0.4.0.zip");
-        println!("Téléchargement d'ovstage 0.4.0 (36 Mo) depuis NVIDIA GitHub Releases...");
-        download_and_extract(OVSTAGE_WIN_URL, &zip, &ovstage_dir)?;
+        println!("Téléchargement d'ovstage 0.4.0 depuis NVIDIA GitHub Releases...");
+        download_and_extract(OVSTAGE_URL, &zip, &ovstage_dir)?;
     }
-    if !ovrtx_dir.join("bin").exists() {
+    if has_valid_runtime(dest).is_none() {
         let zip = dest.join("ovrtx-0.7.0.zip");
-        println!("Téléchargement d'ovrtx 0.7.0 (1,4 Go) depuis NVIDIA GitHub Releases...");
-        download_and_extract(OVRTX_WIN_URL, &zip, &ovrtx_dir)?;
+        println!("Téléchargement d'ovrtx 0.7.0 depuis NVIDIA GitHub Releases...");
+        download_and_extract(OVRTX_URL, &zip, &ovrtx_dir)?;
     }
 
     println!("Runtime NVIDIA installé dans {}", dest.display());
-    Ok(RuntimePaths {
-        ovrtx: ovrtx_dir.join("bin"),
-        ovstage: ovstage_dir.join("bin"),
-    })
+    has_valid_runtime(dest)
+        .ok_or_else(|| anyhow::anyhow!("Runtime NVIDIA incomplet après extraction dans {}", dest.display()))
 }
 
+#[cfg(target_os = "windows")]
 fn download_and_extract(url: &str, zip_path: &Path, out_dir: &Path) -> Result<()> {
     let status = Command::new("curl.exe")
         .args(["-fSL", "--progress-bar", "-o"])
@@ -100,6 +131,41 @@ fn download_and_extract(url: &str, zip_path: &Path, out_dir: &Path) -> Result<()
         .context("extraction avec tar.exe")?;
     if !status.success() {
         bail!("échec de l'extraction de {}", zip_path.display());
+    }
+    let _ = std::fs::remove_file(zip_path);
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn download_and_extract(url: &str, zip_path: &Path, out_dir: &Path) -> Result<()> {
+    let status = Command::new("curl")
+        .args(["-fSL", "-o"])
+        .arg(zip_path)
+        .arg(url)
+        .status()
+        .context("lancement de curl")?;
+    if !status.success() {
+        bail!("échec du téléchargement de {url}");
+    }
+    std::fs::create_dir_all(out_dir)?;
+    let extracted = Command::new("unzip")
+        .args(["-q", "-o"])
+        .arg(zip_path)
+        .arg("-d")
+        .arg(out_dir)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !extracted {
+        let status = Command::new("python3")
+            .args(["-m", "zipfile", "-e"])
+            .arg(zip_path)
+            .arg(out_dir)
+            .status()
+            .context("extraction avec unzip ou python3")?;
+        if !status.success() {
+            bail!("échec de l'extraction de {}", zip_path.display());
+        }
     }
     let _ = std::fs::remove_file(zip_path);
     Ok(())

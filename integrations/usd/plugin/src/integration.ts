@@ -32,6 +32,7 @@ import {
   type ToolContent,
   trackAdvertise,
 } from "./kit.ts"
+import { createUsdLauncher } from "./launcher.ts"
 import { type EntryPut, methodAttacher } from "./method.ts"
 import { readOptions, type UsdOptions } from "./options.ts"
 import { methodsDir, packageRoot, panelDir } from "./paths.ts"
@@ -139,7 +140,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       get: ctx.session?.get ? (input) => ctx.session.get(input as Parameters<typeof ctx.session.get>[0]) : undefined,
     },
     inspectHost: async () => inspectHost(env),
-    installHost: async () => installHost(marker),
+    installHost: async () => installHost(marker, pkg.version, env),
     wsl: deps.wsl,
   })
   const bindings = rpc.bindings as SessionBindings
@@ -150,6 +151,25 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     now: deps.now,
     owns: (sessionID) => bindings.snapshot(sessionID),
   })
+  const resolveSessionDir = async (sessionID: string): Promise<string | undefined> => {
+    if (sessionID && ctx.session?.get) {
+      try {
+        const info = (await ctx.session.get({ sessionID } as Parameters<typeof ctx.session.get>[0])) as {
+          directory?: unknown
+        } | null
+        if (typeof info?.directory === "string" && info.directory) return info.directory
+      } catch {
+        // Fall back to plugin context directory.
+      }
+    }
+    return ctx.location?.directory
+  }
+  const launcher = createUsdLauncher({
+    env,
+    registry,
+    rememberAttachment: (sessionID) => attachments.remember(sessionID),
+    forgetAttachment: (sessionID) => attachments.forget(sessionID),
+  })
   const resolveViewportEndpoint = (sessionID: unknown) => {
     if (typeof sessionID !== "string" || !sessionID) return null
     const bound = registry.binding(sessionID)
@@ -157,7 +177,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
   }
 
   const callViewport = async (
-    method: "context" | "viewport_frame" | "viewport_input" | "viewport_settings" | "focus",
+    method: "context" | "viewport_frame" | "viewport_input" | "viewport_settings" | "focus" | "open_scene",
     input: unknown,
   ) => {
     const payload = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>
@@ -187,10 +207,66 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         await attachments.forget(sessionID)
       return rpc.handlers.detachHost?.(input, context)
     },
-    viewportState: (input) => callViewport("context", input),
-    viewportFrame: (input) => callViewport("viewport_frame", input),
-    viewportInput: (input) => {
+    viewportState: async (input) => {
       const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
+      const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
+      if (resolveViewportEndpoint(sessionID)) {
+        return callViewport("context", input)
+      }
+      const projectDir = await resolveSessionDir(sessionID)
+      return {
+        status: "unavailable",
+        ...launcher.statusFor(sessionID, projectDir),
+      }
+    },
+    viewportFrame: (input) => callViewport("viewport_frame", input),
+    viewportInput: async (input) => {
+      const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
+      const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
+      if (rec.kind === "launch") {
+        if (!sessionID) return { status: "error", error: "Missing sessionID." }
+        const projectDir = await resolveSessionDir(sessionID)
+        const launched = await launcher.start({
+          sessionID,
+          scenePath: typeof rec.scene === "string" ? rec.scene : undefined,
+          createNew: rec.new_scene === true,
+          projectDir,
+        })
+        if (!launched.ok) {
+          return {
+            status: "unavailable",
+            ...launcher.statusFor(sessionID, projectDir),
+            error: launched.error,
+          }
+        }
+        return callViewport("context", { sessionID })
+      }
+      if (rec.kind === "attach_offer") {
+        const offerID = typeof rec.offer_id === "string" ? rec.offer_id : ""
+        if (!sessionID || !offerID) return { status: "unavailable" }
+        const attached = registry.attach(offerID, sessionID, true)
+        if (attached.outcome === "attached") {
+          await attachments.remember(sessionID)
+          return callViewport("context", { sessionID })
+        }
+        const projectDir = await resolveSessionDir(sessionID)
+        return {
+          status: "unavailable",
+          ...launcher.statusFor(sessionID, projectDir),
+        }
+      }
+      if (rec.kind === "stop") {
+        if (sessionID) await launcher.stop(sessionID)
+        const projectDir = await resolveSessionDir(sessionID)
+        return {
+          status: "unavailable",
+          ...launcher.statusFor(sessionID, projectDir),
+        }
+      }
+      if (rec.kind === "open_scene") {
+        const { kind: _k, ...rest } = rec
+        return callViewport("open_scene", rest)
+      }
       if (rec.kind === "settings") {
         const { kind: _k, ...rest } = rec
         return callViewport("viewport_settings", rest)
@@ -308,6 +384,23 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
 
     async usd_viewport(args, context) {
       const action = typeof args.action === "string" ? args.action : "snapshot"
+      if (action === "start") {
+        const target = typeof args.path === "string" && args.path ? args.path : "Start USD RTX engine"
+        await assert(context, PERMISSIONS.apply, [target])
+        const projectDir = await resolveSessionDir(context.sessionID)
+        const launched = await launcher.start({
+          sessionID: context.sessionID,
+          scenePath: typeof args.path === "string" ? args.path : undefined,
+          createNew: args.create_new === true,
+          projectDir,
+        })
+        if (!launched.ok) throw new Error(launched.error)
+        return json(launched)
+      }
+      if (action === "stop") {
+        await assert(context, PERMISSIONS.apply, ["Stop USD RTX engine"])
+        return json(await launcher.stop(context.sessionID))
+      }
       if (action === "open_scene") {
         const target = typeof args.path === "string" && args.path ? args.path : "Open USD scene"
         await assert(context, PERMISSIONS.apply, [target])
@@ -369,6 +462,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
   const cleanup = async () => {
     unsubscribe()
     disconnect()
+    await launcher.dispose().catch(() => {})
     for (const registration of registrations.splice(0).reverse()) await registration.dispose().catch(() => {})
   }
   const rpcDef = {

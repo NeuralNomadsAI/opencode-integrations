@@ -1,0 +1,294 @@
+import { type ChildProcess, spawn } from "node:child_process"
+import { randomBytes } from "node:crypto"
+import { type Dirent, existsSync, readdirSync } from "node:fs"
+import { extname, isAbsolute, join, relative, resolve } from "node:path"
+
+import {
+  defaultDataDir,
+  defaultRuntimeDir,
+  hasValidRuntime,
+  inspectHost,
+  resolveUsdPrevisBinary,
+} from "./host-install.ts"
+import { type OfferRegistry, requestHost } from "./kit.ts"
+
+const USD_EXTENSIONS = new Set([".usd", ".usda", ".usdc", ".usdz"])
+const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", "build", ".codenomad", "cache", "__pycache__"])
+const MAX_SCENE_SCAN_DEPTH = 4
+const MAX_SCENES = 24
+const STARTUP_TIMEOUT_MS = 35_000
+const SHUTDOWN_RPC_TIMEOUT_MS = 3_000
+
+export type SceneOption = { label: string; path: string }
+
+export type LauncherStatus = {
+  installed: boolean
+  starting: boolean
+  error: string | null
+  offers: Array<{ offerID: string; label: string }>
+  scenes: SceneOption[]
+}
+
+export type LaunchResult = { ok: true; offerID: string; scenePath: string } | { ok: false; error: string }
+
+type ManagedProcess = {
+  child: ChildProcess
+  offerKey: string
+  scenePath: string
+  offerID?: string
+}
+
+export function listProjectScenes(projectDir: string | undefined): SceneOption[] {
+  if (!projectDir || !existsSync(projectDir)) return []
+  const found: SceneOption[] = []
+  const walk = (dir: string, depth: number) => {
+    if (depth > MAX_SCENE_SCAN_DEPTH || found.length >= MAX_SCENES) return
+    let entries: Dirent[]
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (found.length >= MAX_SCENES) break
+      if (entry.isDirectory()) {
+        if (!SKIP_DIRS.has(entry.name) && !entry.name.startsWith(".")) {
+          walk(join(dir, entry.name), depth + 1)
+        }
+        continue
+      }
+      if (!entry.isFile()) continue
+      if (entry.name.includes(".usd-previs-live.")) continue
+      const ext = extname(entry.name).toLowerCase()
+      if (!USD_EXTENSIONS.has(ext)) continue
+      const full = join(dir, entry.name)
+      const rel = relative(projectDir, full).replaceAll("\\", "/")
+      found.push({ label: rel, path: full })
+    }
+  }
+  walk(projectDir, 0)
+  found.sort((a, b) => a.label.length - b.label.length || a.label.localeCompare(b.label))
+  return found
+}
+
+function chooseNewScenePath(projectDir: string | undefined, env: NodeJS.ProcessEnv): string {
+  const baseDir = projectDir && existsSync(projectDir) ? projectDir : join(defaultDataDir(env), "scenes")
+  const first = join(baseDir, "scene.usda")
+  if (!existsSync(first)) return first
+  for (let i = 2; i <= 99; i++) {
+    const candidate = join(baseDir, `scene-${i}.usda`)
+    if (!existsSync(candidate)) return candidate
+  }
+  return join(baseDir, `scene-${Date.now()}.usda`)
+}
+
+export function createUsdLauncher(deps: {
+  env: NodeJS.ProcessEnv
+  registry: OfferRegistry
+  rememberAttachment: (sessionID: string) => Promise<void>
+  forgetAttachment: (sessionID: string) => Promise<void>
+}) {
+  const { env, registry, rememberAttachment, forgetAttachment } = deps
+  const managed = new Map<string, ManagedProcess>()
+  const starting = new Set<string>()
+  const lastError = new Map<string, string>()
+
+  const statusFor = (sessionID: string, projectDir: string | undefined): LauncherStatus => {
+    const installed = inspectHost(env).kind === "found"
+    const offers = registry
+      .hosts()
+      .offers.filter((offer) => offer.protocol === "ok")
+      .map((offer) => ({ offerID: offer.offerID, label: offer.label }))
+    return {
+      installed,
+      starting: starting.has(sessionID),
+      error: lastError.get(sessionID) ?? null,
+      offers,
+      scenes: listProjectScenes(projectDir),
+    }
+  }
+
+  const start = async (input: {
+    sessionID: string
+    scenePath?: string
+    createNew?: boolean
+    projectDir?: string
+  }): Promise<LaunchResult> => {
+    const { sessionID, projectDir } = input
+    if (starting.has(sessionID)) {
+      return { ok: false, error: "USD RTX is already starting." }
+    }
+
+    const binary = resolveUsdPrevisBinary(env)
+    const runtimeDir = defaultRuntimeDir(env)
+    if (!binary || !hasValidRuntime(runtimeDir)) {
+      const msg = "USD RTX is not installed yet. Click Install in Settings → Integrations."
+      lastError.set(sessionID, msg)
+      return { ok: false, error: msg }
+    }
+
+    let scenePath: string
+    let createIfMissing = false
+    if (typeof input.scenePath === "string" && input.scenePath.trim()) {
+      const raw = input.scenePath.trim()
+      scenePath = isAbsolute(raw) ? raw : resolve(projectDir || process.cwd(), raw)
+      const ext = extname(scenePath).toLowerCase()
+      if (!USD_EXTENSIONS.has(ext)) {
+        const msg = "Scene path must end with .usd, .usda, .usdc or .usdz."
+        lastError.set(sessionID, msg)
+        return { ok: false, error: msg }
+      }
+      if (!existsSync(scenePath)) {
+        if (input.createNew) {
+          createIfMissing = true
+        } else {
+          const msg = "Selected USD scene file does not exist."
+          lastError.set(sessionID, msg)
+          return { ok: false, error: msg }
+        }
+      }
+    } else if (input.createNew) {
+      scenePath = chooseNewScenePath(projectDir, env)
+      createIfMissing = true
+    } else {
+      const projectScenes = listProjectScenes(projectDir)
+      if (projectScenes[0]) {
+        scenePath = projectScenes[0].path
+      } else {
+        scenePath = chooseNewScenePath(projectDir, env)
+        createIfMissing = true
+      }
+    }
+
+    starting.add(sessionID)
+    lastError.delete(sessionID)
+
+    const offerKey = `usd-managed-${randomBytes(8).toString("hex")}`
+    const beforeOffers = new Set(registry.hosts().offers.map((offer) => offer.offerID))
+    const args = ["--scene", scenePath, ...(createIfMissing ? ["--create-if-missing"] : [])]
+
+    try {
+      const child = spawn(binary, args, {
+        cwd: projectDir && existsSync(projectDir) ? projectDir : undefined,
+        env: {
+          ...env,
+          OPENCODE_USD_OFFER_KEY: offerKey,
+          USD_PREVIS_RUNTIME_DIR: runtimeDir,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      })
+
+      let stderrTail = ""
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000)
+      })
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000)
+      })
+
+      const entry: ManagedProcess = { child, offerKey, scenePath }
+      managed.set(sessionID, entry)
+
+      const offerID = await new Promise<string>((resolveOffer, rejectOffer) => {
+        let settled = false
+        const finish = (err: Error | null, id?: string) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          unsubscribe()
+          child.off("exit", onExit)
+          child.off("error", onError)
+          if (err) rejectOffer(err)
+          else resolveOffer(id as string)
+        }
+
+        const check = () => {
+          const fresh = registry.hosts().offers.find((o) => !beforeOffers.has(o.offerID) && o.protocol === "ok")
+          if (fresh) finish(null, fresh.offerID)
+        }
+        const onExit = (code: number | null) => {
+          managed.delete(sessionID)
+          const detail = stderrTail.trim().split(/\r?\n/).at(-1) || `usd-previs exited (${code ?? "signal"})`
+          finish(new Error(detail))
+        }
+        const onError = (err: Error) => {
+          managed.delete(sessionID)
+          finish(err)
+        }
+
+        const unsubscribe = registry.onChange(() => check())
+        const timer = setTimeout(() => {
+          try {
+            child.kill()
+          } catch {
+            // Ignore cleanup failure.
+          }
+          managed.delete(sessionID)
+          finish(new Error("Timed out waiting for usd-previs to initialize RTX."))
+        }, STARTUP_TIMEOUT_MS)
+
+        child.on("exit", onExit)
+        child.on("error", onError)
+        check()
+      })
+
+      entry.offerID = offerID
+      child.once("exit", () => {
+        if (managed.get(sessionID)?.child === child) managed.delete(sessionID)
+      })
+
+      const attached = registry.attach(offerID, sessionID, true)
+      if (attached.outcome !== "attached") {
+        throw new Error(`Failed to attach usd-previs (${attached.outcome}).`)
+      }
+      await rememberAttachment(sessionID)
+      return { ok: true, offerID, scenePath }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      lastError.set(sessionID, msg)
+      return { ok: false, error: msg }
+    } finally {
+      starting.delete(sessionID)
+    }
+  }
+
+  const stop = async (sessionID: string): Promise<{ ok: boolean }> => {
+    const bound = registry.binding(sessionID)
+    if (bound) {
+      await requestHost(
+        bound.endpoint,
+        "shutdown",
+        { script_handle: bound.scriptHandle },
+        { timeoutMs: SHUTDOWN_RPC_TIMEOUT_MS },
+      ).catch(() => {})
+      await forgetAttachment(sessionID).catch(() => {})
+      registry.detach(sessionID)
+    }
+    const entry = managed.get(sessionID)
+    if (entry) {
+      managed.delete(sessionID)
+      if (entry.child.exitCode === null && !entry.child.killed) {
+        setTimeout(() => {
+          if (entry.child.exitCode === null && !entry.child.killed) {
+            try {
+              entry.child.kill()
+            } catch {
+              // Ignore already-exited child.
+            }
+          }
+        }, 600)
+      }
+    }
+    lastError.delete(sessionID)
+    return { ok: true }
+  }
+
+  const dispose = async () => {
+    for (const sessionID of [...managed.keys()]) {
+      await stop(sessionID).catch(() => {})
+    }
+  }
+
+  return { statusFor, start, stop, dispose }
+}
