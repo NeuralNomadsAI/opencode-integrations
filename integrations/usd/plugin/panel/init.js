@@ -263,12 +263,12 @@ function updateSettings(patch) {
 // paces itself for as long as it runs. It reads once more after the launch ends, in case that read did not
 // answer in time, and gives up after a few failed reads in a row (Refresh resumes). One loop per visit.
 let following = null
-// The read that asked to follow while the loop ran (its `stateSeq`), or null.
+// The read that asked to follow while the loop ran (its `stateSeq` and tree choice), or null.
 let followAgain = null
 async function followLaunch(includeTree, targetVisit) {
   if (following === targetVisit) {
-    // Asked while this visit's loop runs (it may be about to stop): it goes on once it ends.
-    followAgain = stateSeq
+    // Asked while this visit's loop runs (it may be about to stop): it goes on once it ends, as that read asked.
+    followAgain = { seq: stateSeq, includeTree }
     return
   }
   following = targetVisit
@@ -291,8 +291,9 @@ async function followLaunch(includeTree, targetVisit) {
     if (following === targetVisit) following = null
   }
   // Only if that read is still the latest: a newer one pending decides (and follows) itself.
-  if (followAgain === stateSeq && visit === targetVisit && !state && launcher.starting) {
-    void followLaunch(includeTree, targetVisit)
+  const again = followAgain
+  if (again && again.seq === stateSeq && visit === targetVisit && !state && launcher.starting) {
+    void followLaunch(again.includeTree, targetVisit)
   }
 }
 
@@ -341,7 +342,8 @@ async function refresh(includeTree) {
 }
 
 async function launchEngine(opts) {
-  if (launching || !codenomad.viewport) return
+  // A click from a launcher drawn before a host was confirmed launches nothing.
+  if (launching || state || !codenomad.viewport) return
   launching = true
   let clicked = false
   launcher.error = null
