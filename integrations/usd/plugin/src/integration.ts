@@ -48,6 +48,8 @@ export const PERMISSIONS = {
 } as const
 
 const MAX_TEXT = 100_000
+// Below CodeNomad's 19 s panel call timeout.
+const PANEL_WAIT_MS = 15_000
 // Rune sends only these view-only kinds over the engine's direct stream; everything else uses verified RPC.
 const DIRECT_INPUTS = [
   "orbit",
@@ -338,8 +340,15 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
       const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
       if (!sessionID) return { status: "unavailable" }
-      const live = (await readViewportState(input, context?.signal)) as { status?: unknown } | null
+      let live = (await readViewportState(input, context?.signal)) as { status?: unknown } | null
       if (live && live.status !== "unavailable") return live
+      // While this conversation's engine starts, answer once it is ready (or still starting) within the panel's
+      // call budget, so the panel can keep asking without a timer.
+      if (launcher.isStarting(sessionID) && (await verifyOwnership(sessionID, context?.signal))) {
+        await launcher.waitForLaunch(sessionID, PANEL_WAIT_MS, context?.signal)
+        live = (await readViewportState(input, context?.signal)) as { status?: unknown } | null
+        if (live && live.status !== "unavailable") return live
+      }
       if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
       return {
         status: "unavailable",
@@ -354,14 +363,19 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         if (!sessionID) return { status: "error", error: "Missing sessionID." }
         if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
         const projectDir = locationDir()
-        const launched = await launcher.start({
+        // The launch outlives this call (RTX can take longer than the panel's call budget); the panel then
+        // follows it through viewportState.
+        const launch = launcher.start({
           sessionID,
           scenePath: typeof rec.scene === "string" ? rec.scene : undefined,
           createNew: rec.new_scene === true,
           projectDir,
-          signal: context?.signal,
-          verifyOwnership: () => verifyOwnership(sessionID, context?.signal),
+          verifyOwnership: () => verifyOwnership(sessionID),
         })
+        if (!(await launcher.waitForLaunch(sessionID, PANEL_WAIT_MS, context?.signal))) {
+          return { status: "unavailable", ...launcher.statusFor(sessionID, projectDir) }
+        }
+        const launched = await launch
         if (!launched.ok) {
           if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
           return {

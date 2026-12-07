@@ -14,7 +14,6 @@ let tree = []
 let settingsOpen = false
 let inspectorOpen = false
 let selectedPrim = null
-let refreshing = false
 let stateSeq = 0
 let dragging = false
 let dragMode = "orbit"
@@ -35,7 +34,6 @@ async function connectState(includeTree) {
   if (!codenomad.viewport) return
   const seq = ++stateSeq
   const targetSession = ctx?.sessionId
-  refreshing = true
   try {
     const next = await codenomad.viewport.state({
       integration: INTEGRATION,
@@ -67,13 +65,12 @@ async function connectState(includeTree) {
     }
   } catch (_) {
     // Keep last known state on transient hiccup.
-  } finally {
-    if (seq === stateSeq) refreshing = false
   }
 }
 
 async function sendInput(payload, wantRemoteState) {
-  if (!codenomad.viewport) return
+  // Without a verified state for this conversation there is no host to drive.
+  if (!codenomad.viewport || !state) return
   try {
     const req = Object.assign({ integration: INTEGRATION }, payload)
     if (state?.offer_id && !req.expected_offer_id) {
@@ -140,6 +137,9 @@ function handlePick(ev) {
   }
 }
 
+// Rune keeps enabled panels running while hidden; only a shown panel (render) asks for its conversation's host,
+// since that first ask may attach the sole free one.
+let discoveredSession
 codenomad.contextChanged.Connect((next) => {
   const prevSession = ctx?.sessionId
   ctx = next || ctx
@@ -148,7 +148,7 @@ codenomad.contextChanged.Connect((next) => {
     directActive = false
     tree = []
     selectedPrim = null
-    void connectState(inspectorOpen)
+    discoveredSession = undefined
   }
 })
 
@@ -172,8 +172,6 @@ if (codenomad.viewport?.changed) {
   })
 }
 
-void connectState(false)
-
 function updateSettings(patch) {
   void sendInput(Object.assign({ kind: "settings" }, patch), true)
 }
@@ -182,18 +180,29 @@ async function launchEngine(opts) {
   if (launching || !codenomad.viewport) return
   launching = true
   launcher.error = null
+  const targetSession = ctx?.sessionId
   try {
     const res = await codenomad.viewport.input(Object.assign({ integration: INTEGRATION, kind: "launch" }, opts || {}))
+    if (ctx?.sessionId !== targetSession) return
     if (res && res.status === "unavailable") {
+      const starting = !!res.starting && !res.error
       launcher = {
         installed: res.installed !== false,
-        starting: false,
-        error: typeof res.error === "string" ? res.error : label("Failed to start USD RTX.", "Échec du démarrage."),
+        starting,
+        error: starting
+          ? null
+          : typeof res.error === "string"
+            ? res.error
+            : label("Failed to start USD RTX.", "Échec du démarrage."),
         offers: Array.isArray(res.offers) ? res.offers : [],
         scenes: Array.isArray(res.scenes) ? res.scenes : [],
       }
       state = null
       directActive = false
+      // RTX can outlast one call: each state call waits for the launch, so this loop paces itself.
+      for (let i = 0; i < 6 && launcher.starting && !state && ctx?.sessionId === targetSession; i++) {
+        await connectState(inspectorOpen)
+      }
     } else {
       await connectState(inspectorOpen)
     }
@@ -515,6 +524,10 @@ function renderLauncher() {
 
 module.exports = {
   render() {
+    if (discoveredSession !== ctx?.sessionId) {
+      discoveredSession = ctx?.sessionId
+      void connectState(false)
+    }
     const wide = !!(ctx && (ctx.wide || ctx.layout === "floating"))
     const aspect =
       state?.settings?.width && state?.settings?.height ? state.settings.width / state.settings.height : 16 / 9

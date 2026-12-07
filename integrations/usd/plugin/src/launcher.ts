@@ -33,7 +33,7 @@ export type LaunchResult = { ok: true; offerID: string; scenePath: string } | { 
 
 type ManagedProcess = {
   child: ChildProcess
-  offerKey: string
+  sessionID: string
   scenePath: string
   offerID?: string
 }
@@ -106,8 +106,9 @@ export function createUsdLauncher(deps: {
   forgetAttachment: (sessionID: string) => Promise<void>
 }) {
   const { env, registry, offerForKey, rememberAttachment, forgetAttachment } = deps
+  // Every spawned engine by its offer key, so a later launch never orphans an earlier one.
   const managed = new Map<string, ManagedProcess>()
-  const starting = new Set<string>()
+  const pending = new Map<string, Promise<LaunchResult>>()
   const lastError = new Map<string, string>()
   const launchingKeys = sharedLaunchingKeys()
   const stoppingOffers = sharedStoppingOffers()
@@ -140,28 +141,55 @@ export function createUsdLauncher(deps: {
       .map((offer) => ({ offerID: offer.offerID, label: offer.label }))
     return {
       installed,
-      starting: starting.has(sessionID),
+      starting: pending.has(sessionID),
       error: lastError.get(sessionID) ?? null,
       offers,
       scenes: listProjectScenes(projectDir),
     }
   }
 
-  const start = async (input: {
+  type LaunchInput = {
     sessionID: string
     scenePath?: string
     createNew?: boolean
     projectDir?: string
     signal?: AbortSignal
     verifyOwnership?: () => Promise<boolean>
-  }): Promise<LaunchResult> => {
+  }
+
+  // A second launch for the same conversation joins the one in flight.
+  const start = (input: LaunchInput): Promise<LaunchResult> => {
+    const running = pending.get(input.sessionID)
+    if (running) return running
+    const launch = launchOnce(input).finally(() => pending.delete(input.sessionID))
+    pending.set(input.sessionID, launch)
+    return launch
+  }
+
+  // Waits at most `ms` for the conversation's launch; true when none is still running.
+  const waitForLaunch = async (sessionID: string, ms: number, signal?: AbortSignal): Promise<boolean> => {
+    const running = pending.get(sessionID)
+    if (!running) return true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
+    await Promise.race([
+      running,
+      new Promise<void>((done) => {
+        timer = setTimeout(done, ms)
+        onAbort = done
+        signal?.addEventListener("abort", onAbort, { once: true })
+      }),
+    ])
+    clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener("abort", onAbort)
+    return !pending.has(sessionID)
+  }
+
+  const launchOnce = async (input: LaunchInput): Promise<LaunchResult> => {
     const { sessionID, projectDir, signal, verifyOwnership } = input
     const effectiveSignal = signal ? AbortSignal.any([signal, disposeController.signal]) : disposeController.signal
     if (disposed || effectiveSignal.aborted) {
       return { ok: false, error: "Launch cancelled." }
-    }
-    if (starting.has(sessionID)) {
-      return { ok: false, error: "USD RTX is already starting." }
     }
 
     const binary = resolveUsdPrevisBinary(env)
@@ -205,7 +233,6 @@ export function createUsdLauncher(deps: {
       }
     }
 
-    starting.add(sessionID)
     lastError.delete(sessionID)
     const before = registry.binding(sessionID)
 
@@ -243,8 +270,8 @@ export function createUsdLauncher(deps: {
         stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000)
       })
 
-      const entry: ManagedProcess = { child, offerKey, scenePath }
-      managed.set(sessionID, entry)
+      const entry: ManagedProcess = { child, sessionID, scenePath }
+      managed.set(offerKey, entry)
 
       const killChild = () => {
         try {
@@ -252,7 +279,7 @@ export function createUsdLauncher(deps: {
         } catch {
           // Ignore cleanup failure.
         }
-        if (managed.get(sessionID)?.child === child) managed.delete(sessionID)
+        managed.delete(offerKey)
       }
 
       const offerID = await new Promise<string>((resolveOffer, rejectOffer) => {
@@ -279,12 +306,12 @@ export function createUsdLauncher(deps: {
           finish(new Error("Launch cancelled."))
         }
         const onExit = (code: number | null) => {
-          if (managed.get(sessionID)?.child === child) managed.delete(sessionID)
+          managed.delete(offerKey)
           const detail = stderrTail.trim().split(/\r?\n/).at(-1) || `usd-previs exited (${code ?? "signal"})`
           finish(new Error(detail))
         }
         const onError = (err: Error) => {
-          if (managed.get(sessionID)?.child === child) managed.delete(sessionID)
+          managed.delete(offerKey)
           finish(err)
         }
 
@@ -309,9 +336,7 @@ export function createUsdLauncher(deps: {
       })
 
       entry.offerID = offerID
-      child.once("exit", () => {
-        if (managed.get(sessionID)?.child === child) managed.delete(sessionID)
-      })
+      child.once("exit", () => managed.delete(offerKey))
 
       if (
         disposed ||
@@ -342,7 +367,6 @@ export function createUsdLauncher(deps: {
       return { ok: false, error: msg }
     } finally {
       launchingKeys.delete(offerKey)
-      starting.delete(sessionID)
     }
   }
 
@@ -377,9 +401,9 @@ export function createUsdLauncher(deps: {
         }
       }
     }
-    const entry = managed.get(sessionID)
-    if (entry && (!targetOfferID || entry.offerID === targetOfferID)) {
-      managed.delete(sessionID)
+    for (const [offerKey, entry] of managed) {
+      if (!targetOfferID || entry.sessionID !== sessionID || entry.offerID !== targetOfferID) continue
+      managed.delete(offerKey)
       if (entry.child.exitCode === null && !entry.child.killed) {
         setTimeout(() => {
           if (entry.child.exitCode === null && !entry.child.killed) {
@@ -399,11 +423,11 @@ export function createUsdLauncher(deps: {
   const dispose = async () => {
     disposed = true
     disposeController.abort()
-    for (const [sessionID, entry] of [...managed.entries()]) {
-      managed.delete(sessionID)
-      const bound = registry.binding(sessionID)
+    for (const [offerKey, entry] of [...managed.entries()]) {
+      managed.delete(offerKey)
+      const bound = registry.binding(entry.sessionID)
       if (bound && entry.offerID && bound.offerID === entry.offerID) {
-        await stop(sessionID, entry.offerID).catch(() => {})
+        await stop(entry.sessionID, entry.offerID).catch(() => {})
       }
       if (entry.child.exitCode === null && !entry.child.killed) {
         try {
@@ -415,5 +439,7 @@ export function createUsdLauncher(deps: {
     }
   }
 
-  return { statusFor, isReservedOffer, start, stop, dispose }
+  const isStarting = (sessionID: string) => pending.has(sessionID)
+
+  return { statusFor, isReservedOffer, isStarting, start, waitForLaunch, stop, dispose }
 }
