@@ -48,8 +48,11 @@ export const PERMISSIONS = {
 } as const
 
 const MAX_TEXT = 100_000
-// Below CodeNomad's 19 s panel call timeout.
-const PANEL_WAIT_MS = 15_000
+// A panel answer's whole budget, below CodeNomad's 19 s panel call timeout; a launch wait leaves time to read.
+const PANEL_BUDGET_MS = 15_000
+const LAUNCH_WAIT_MS = 10_000
+const panelBudget = (signal?: AbortSignal) =>
+  signal ? AbortSignal.any([signal, AbortSignal.timeout(PANEL_BUDGET_MS)]) : AbortSignal.timeout(PANEL_BUDGET_MS)
 // Rune sends only these view-only kinds over the engine's direct stream; everything else uses verified RPC.
 const DIRECT_INPUTS = [
   "orbit",
@@ -227,9 +230,13 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
   const tagState = (offerID: string, out: unknown) => {
     if (!out || typeof out !== "object") return out
     const state: Record<string, unknown> = { ...(out as Record<string, unknown>), offer_id: offerID }
-    if (state.direct_stream && typeof state.direct_stream === "object") {
+    // Engines before 0.1.2 (no instance_id) accept edits on their stream: they are driven through RPC only.
+    if (state.direct_stream && typeof state.direct_stream === "object" && typeof state.instance_id === "string") {
       state.direct_stream = { ...(state.direct_stream as Record<string, unknown>), inputs: DIRECT_INPUTS }
+    } else {
+      delete state.direct_stream
     }
+    delete state.direct_shm // No CodeNomad client reads shared memory.
     return state
   }
 
@@ -340,13 +347,14 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
       const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
       if (!sessionID) return { status: "unavailable" }
-      let live = (await readViewportState(input, context?.signal)) as { status?: unknown } | null
-      if (live && live.status !== "unavailable") return live
-      // While this conversation's engine starts, answer once it is ready (or still starting) within the panel's
-      // call budget, so the panel can keep asking without a timer.
-      if (launcher.isStarting(sessionID) && (await verifyOwnership(sessionID, context?.signal))) {
-        await launcher.waitForLaunch(sessionID, PANEL_WAIT_MS, context?.signal)
-        live = (await readViewportState(input, context?.signal)) as { status?: unknown } | null
+      const budget = panelBudget(context?.signal)
+      // While this conversation's engine starts, wait for it (so the panel can keep asking without a timer) and
+      // never auto-attach another host meanwhile.
+      if (launcher.isStarting(sessionID) && (await verifyOwnership(sessionID, budget))) {
+        await launcher.waitForLaunch(sessionID, LAUNCH_WAIT_MS, budget)
+      }
+      if (!launcher.isStarting(sessionID)) {
+        const live = (await readViewportState(input, budget)) as { status?: unknown } | null
         if (live && live.status !== "unavailable") return live
       }
       if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
@@ -372,7 +380,9 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
           projectDir,
           verifyOwnership: () => verifyOwnership(sessionID),
         })
-        if (!(await launcher.waitForLaunch(sessionID, PANEL_WAIT_MS, context?.signal))) {
+        const budget = panelBudget(context?.signal)
+        if (!(await launcher.waitForLaunch(sessionID, LAUNCH_WAIT_MS, budget))) {
+          if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
           return { status: "unavailable", ...launcher.statusFor(sessionID, projectDir) }
         }
         const launched = await launch
@@ -384,7 +394,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
             error: launched.error,
           }
         }
-        return callBoundViewport("context", { sessionID, expected_offer_id: launched.offerID }, context?.signal)
+        return callBoundViewport("context", { sessionID, expected_offer_id: launched.offerID }, budget)
       }
       if (rec.kind === "attach_offer") {
         const offerID = typeof rec.offer_id === "string" ? rec.offer_id : ""

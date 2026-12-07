@@ -176,6 +176,19 @@ function updateSettings(patch) {
   void sendInput(Object.assign({ kind: "settings" }, patch), true)
 }
 
+// RTX can outlast one call: each state call waits for this conversation's launch, so this loop paces itself.
+async function followLaunch(includeTree, targetSession) {
+  for (let i = 0; i < 6 && launcher.starting && !state && ctx?.sessionId === targetSession; i++) {
+    await connectState(includeTree)
+  }
+}
+
+async function refresh(includeTree) {
+  const targetSession = ctx?.sessionId
+  await connectState(includeTree)
+  await followLaunch(includeTree, targetSession)
+}
+
 async function launchEngine(opts) {
   if (launching || !codenomad.viewport) return
   launching = true
@@ -199,10 +212,7 @@ async function launchEngine(opts) {
       }
       state = null
       directActive = false
-      // RTX can outlast one call: each state call waits for the launch, so this loop paces itself.
-      for (let i = 0; i < 6 && launcher.starting && !state && ctx?.sessionId === targetSession; i++) {
-        await connectState(inspectorOpen)
-      }
+      await followLaunch(inspectorOpen, targetSession)
     } else {
       await connectState(inspectorOpen)
     }
@@ -470,6 +480,9 @@ function renderLauncher() {
 
   if (busy) {
     children.push(ui.text(label("Starting USD RTX…", "Démarrage d'USD RTX…")))
+    if (!launching) {
+      children.push(ui.button(label("Refresh", "Actualiser"), { onPress: () => void refresh(false) }))
+    }
     return ui.col({ gap: 6, pad: 12 }, children)
   }
 
@@ -489,7 +502,7 @@ function renderLauncher() {
     )
     children.push(
       ui.button(label("Refresh", "Actualiser"), {
-        onPress: () => void connectState(false),
+        onPress: () => void refresh(false),
       }),
     )
   } else {
@@ -499,7 +512,7 @@ function renderLauncher() {
           onPress: () => void launchEngine({ new_scene: true }),
         }),
         ui.button(label("Refresh", "Actualiser"), {
-          onPress: () => void connectState(false),
+          onPress: () => void refresh(false),
         }),
       ]),
     )
@@ -526,7 +539,7 @@ module.exports = {
   render() {
     if (discoveredSession !== ctx?.sessionId) {
       discoveredSession = ctx?.sessionId
-      void connectState(false)
+      void refresh(false)
     }
     const wide = !!(ctx && (ctx.wide || ctx.layout === "floating"))
     const aspect =

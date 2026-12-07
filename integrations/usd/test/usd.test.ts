@@ -256,7 +256,7 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
   let shutdownCalled = false
   let host1Inputs = 0
   let host2Inputs = 0
-  const makeHost = (doc: string, instanceID: string, onInput?: () => void) =>
+  const makeHost = (doc: string, instanceID: string | undefined, onInput?: () => void) =>
     startFakeHost({
       hostVersion: readPackage().version,
       appVersion: readPackage().version,
@@ -268,7 +268,7 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
       },
       methods: {
         context: () => ({
-          instance_id: instanceID,
+          ...(instanceID ? { instance_id: instanceID } : {}),
           document: doc,
           revision: 1,
           camera_mode: "agent",
@@ -290,7 +290,8 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
   const host2 = await makeHost("alt.usda", "usd_host_2", () => {
     host2Inputs += 1
   })
-  const host3 = await makeHost("set.usda", "usd_host_3")
+  // Like a 0.1.1 engine: no instance_id.
+  const host3 = await makeHost("set.usda", undefined)
   const plugin = await loadPlugin()
   try {
     mkdirSync(join(project, "scenes"), { recursive: true })
@@ -415,6 +416,17 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
     })) as { camera_mode: string }
     assert.equal(boundCmd.camera_mode, "user")
     assert.equal(host2Inputs, 1)
+
+    // Engines before 0.1.2 accept edits on their stream, so they never get one: RPC only.
+    const legacyOffer = idle.offers.find((o) => o.label === "set.usda")
+    assert.ok(legacyOffer)
+    const legacy = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_test",
+      kind: "attach_offer",
+      offer_id: legacyOffer.offerID,
+    })) as Record<string, unknown>
+    assert.equal(legacy.document, "set.usda")
+    assert.equal(legacy.direct_stream, undefined)
   } finally {
     await plugin.cleanup()
     await host.close()
