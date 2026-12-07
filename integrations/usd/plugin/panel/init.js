@@ -248,15 +248,16 @@ function updateSettings(patch) {
 // paces itself for as long as it runs. It reads once more after the launch ends, in case that read did not
 // answer in time, and gives up after a few failed reads in a row (Refresh resumes). One loop per visit.
 let following = null
-let followAgain = false
+// The read that asked to follow while the loop ran (its `stateSeq`), or null.
+let followAgain = null
 async function followLaunch(includeTree, targetVisit) {
   if (following === targetVisit) {
     // Asked while this visit's loop runs (it may be about to stop): it goes on once it ends.
-    followAgain = true
+    followAgain = stateSeq
     return
   }
   following = targetVisit
-  followAgain = false
+  followAgain = null
   try {
     let wasStarting = launcher.starting
     let failures = 0
@@ -271,7 +272,10 @@ async function followLaunch(includeTree, targetVisit) {
   } finally {
     if (following === targetVisit) following = null
   }
-  if (followAgain && visit === targetVisit && !state && launcher.starting) void followLaunch(includeTree, targetVisit)
+  // Only if that read is still the latest: a newer one pending decides (and follows) itself.
+  if (followAgain === stateSeq && visit === targetVisit && !state && launcher.starting) {
+    void followLaunch(includeTree, targetVisit)
+  }
 }
 
 // Said rather than left on "Installing…", the idle launcher or a frozen picture with live-looking controls: a launch

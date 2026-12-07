@@ -368,9 +368,13 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       // The last check's deadline: the answer still arrives within CodeNomad's panel call timeout.
       const answerBy = AbortSignal.timeout(ANSWER_BY_MS)
       const lastCheck = context?.signal ? AbortSignal.any([context.signal, answerBy]) : answerBy
-      // While this conversation's engine starts, wait for it (so the panel can keep asking without a timer) and
-      // never auto-attach another host meanwhile.
-      if (launcher.isStarting(sessionID) && (await verifyOwnership(sessionID, budget))) {
+      // While this conversation's engine starts with no host attached, wait for it (so the panel can keep asking
+      // without a timer); a host already attached is read at once, with the whole budget.
+      if (
+        launcher.isStarting(sessionID) &&
+        !registry.binding(sessionID) &&
+        (await verifyOwnership(sessionID, budget))
+      ) {
         await launcher.waitForLaunch(sessionID, LAUNCH_WAIT_MS, budget)
       }
       // A host already attached (even one attached during a launch) is read; a launching conversation auto-attaches
@@ -379,13 +383,11 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         const live = (await readViewportState(input, budget)) as { status?: unknown } | null
         if (live && live.status !== "unavailable") return live
       }
-      // Taken with nothing awaited since the read decision: a launch ending during the check below still reports
-      // `starting`, so the panel asks again instead of stopping on the launcher.
-      const status = launcher.statusFor(sessionID, locationDir())
       if (!(await verifyOwnership(sessionID, lastCheck))) return { status: "unavailable" }
-      // A host is attached (and was read) but did not answer: a failed read the panel retries, even during a launch.
+      // Taken after the last await (an install failing meanwhile reports its own error). A host attached (by a
+      // launch ending meanwhile, or one that did not answer): a failed read the panel retries, then reads it.
       if (registry.binding(sessionID)) return { status: "unavailable" }
-      return { status: "unavailable", ...status }
+      return { status: "unavailable", ...launcher.statusFor(sessionID, locationDir()) }
     },
     viewportFrame: (input, context) => callBoundViewport("viewport_frame", input, context?.signal),
     viewportInput: async (input, context) => {
