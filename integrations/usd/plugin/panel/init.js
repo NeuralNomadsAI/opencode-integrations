@@ -51,6 +51,8 @@ async function connectState(includeTree, inFollow) {
     if (!next || typeof next !== "object") return false
     // The host shown stays until the retries fail too (then `unanswered` clears it).
     if (next.status === "unavailable" && !("installed" in next)) return false
+    // Every host answer names its offer: anything else is neither a host nor a launcher status.
+    if (next.status !== "unavailable" && typeof next.offer_id !== "string") return false
     if (next.status !== "unavailable") {
       state = next
       launcher.error = null
