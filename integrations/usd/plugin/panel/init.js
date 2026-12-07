@@ -80,6 +80,7 @@ async function sendInput(payload, wantRemoteState) {
       req.expected_instance_id = state.instance_id
     }
     const targetSession = ctx?.sessionId
+    const sentTo = state
     const res = await codenomad.viewport.input(req)
     // The conversation changed meanwhile: its panel refreshes when shown.
     if (ctx?.sessionId !== targetSession) return
@@ -92,8 +93,16 @@ async function sendInput(payload, wantRemoteState) {
       if (wantRemoteState) {
         await connectState(inspectorOpen)
       } else {
-        // A camera move answers with the host's new state (camera mode included): keep it.
-        if (state && typeof res.revision === "number") state = Object.assign({ offer_id: state.offer_id }, res)
+        // A camera move answers with the host's new state (camera mode included): keep it while the panel still
+        // shows that same host.
+        if (
+          state &&
+          typeof res.revision === "number" &&
+          state.offer_id === sentTo.offer_id &&
+          state.instance_id === sentTo.instance_id
+        ) {
+          state = Object.assign({ offer_id: state.offer_id, instance_id: state.instance_id }, res)
+        }
         await codenomad.viewport.frame({ integration: INTEGRATION })
       }
     } else {

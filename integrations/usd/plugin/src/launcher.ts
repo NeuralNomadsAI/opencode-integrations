@@ -416,11 +416,12 @@ export function createUsdLauncher(deps: {
     }
     // Unbound, this conversation only stops engines no conversation can reach any more (offer gone or never
     // advertised): an engine still offered may now be attached to another conversation.
-    const offered = new Set(registry.hosts().offers.map((offer) => offer.offerID))
+    // The engine's current offer comes from its key: a re-advertised engine gets a new offer ID.
     for (const [offerKey, entry] of managed) {
       if (entry.sessionID !== sessionID) continue
-      if (targetOfferID && entry.offerID !== targetOfferID) continue
-      if (!bound && entry.offerID && offered.has(entry.offerID)) continue
+      const live = offerForKey(offerKey)
+      if (targetOfferID && (live ?? entry.offerID) !== targetOfferID) continue
+      if (!bound && live) continue
       managed.delete(offerKey)
       if (entry.child.exitCode === null && !entry.child.killed) {
         setTimeout(() => {
