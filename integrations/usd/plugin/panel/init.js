@@ -252,20 +252,22 @@ async function followLaunch(includeTree, targetVisit) {
       wasStarting = launcher.starting
       failures = (await connectState(includeTree)) ? 0 : failures + 1
     }
-    if (failures >= 3 && visit === targetVisit && !state) {
-      // Said rather than left on "Installing…": the launch may well go on, Refresh shows where it stands.
-      launcher = Object.assign({}, launcher, {
-        starting: false,
-        installing: false,
-        error: label(
-          "Lost track of the launch. Refresh to see where it stands.",
-          "Suivi du lancement perdu. Actualisez pour voir où il en est.",
-        ),
-      })
-    }
+    if (failures >= 3 && visit === targetVisit && !state) unanswered()
   } finally {
     if (following === targetVisit) following = null
   }
+}
+
+// Said rather than left on "Installing…" or the idle launcher: a launch may well go on, Refresh shows where it is.
+function unanswered() {
+  launcher = Object.assign({}, launcher, {
+    starting: false,
+    installing: false,
+    error: label(
+      "USD RTX did not answer. Refresh to see where it stands.",
+      "USD RTX n'a pas répondu. Actualisez pour voir où il en est.",
+    ),
+  })
 }
 
 // Stops this conversation's launch from waiting (an install shared with others goes on).
@@ -282,9 +284,11 @@ async function cancelLaunch(launchId) {
 async function refresh(includeTree) {
   const targetVisit = visit
   // A few tries: coming back to a conversation mid-launch, one failed read must not hide the launch.
-  for (let i = 0; i < 3 && visit === targetVisit; i++) {
-    if (await connectState(includeTree)) break
+  let answered = false
+  for (let i = 0; i < 3 && visit === targetVisit && !answered; i++) {
+    answered = await connectState(includeTree)
   }
+  if (!answered && visit === targetVisit && !state) return unanswered()
   await followLaunch(includeTree, targetVisit)
 }
 
@@ -298,26 +302,22 @@ async function launchEngine(opts) {
     if (visit !== targetVisit) return
     // Neither starting nor failed (the engine is up but its first read did not answer): ask for the state.
     if (res && res.status === "unavailable" && !res.starting && typeof res.error !== "string") {
+      // Neither starting nor refused (or a bare reply): the state says where it stands.
       await refresh(inspectorOpen)
-      // A bare reply (no launcher status) and no read since: the launch may still run, so it is said.
-      if (!("installed" in res) && visit === targetVisit && !state && !launcher.starting && !launcher.error) {
-        launcher.error = label(
-          "Lost track of the launch. Refresh to see where it stands.",
-          "Suivi du lancement perdu. Actualisez pour voir où il en est.",
-        )
-      }
     } else if (res && res.status === "unavailable") {
-      const starting = !!res.starting && !res.error
+      // A refused second scene still reports the launch in progress, which keeps being followed.
+      const starting = !!res.starting
       launcher = {
         installed: res.installed !== false,
         installing: !!res.installing,
         starting,
         launch_id: typeof res.launch_id === "string" ? res.launch_id : null,
-        error: starting
-          ? null
-          : typeof res.error === "string"
+        error:
+          typeof res.error === "string"
             ? res.error
-            : label("Failed to start USD RTX.", "Échec du démarrage."),
+            : starting
+              ? null
+              : label("Failed to start USD RTX.", "Échec du démarrage."),
         offers: Array.isArray(res.offers) ? res.offers : [],
         scenes: Array.isArray(res.scenes) ? res.scenes : [],
       }
@@ -325,14 +325,8 @@ async function launchEngine(opts) {
       directActive = false
       await followLaunch(inspectorOpen, targetVisit)
     } else {
+      // Started, or its own answer lost: the state says where it stands (and says when nothing answers).
       await refresh(inspectorOpen)
-      // The launch's own answer was lost and no read shows it: said, since it may still be running.
-      if (!res && visit === targetVisit && !state && !launcher.starting && !launcher.error) {
-        launcher.error = label(
-          "Lost track of the launch. Refresh to see where it stands.",
-          "Suivi du lancement perdu. Actualisez pour voir où il en est.",
-        )
-      }
     }
   } catch (err) {
     if (visit === targetVisit) {

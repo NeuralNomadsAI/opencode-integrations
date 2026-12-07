@@ -148,6 +148,8 @@ function runInstallRuntimeProcess(binaryPath: string, runtimeDir: string, env: N
       killTree(child)
     }, RUNTIME_INSTALL_TIMEOUT_MS)
     child.on("error", (err) => {
+      // After a timeout, a failed kill must not settle early: only `close` (the process gone) does.
+      if (timedOut) return
       clearTimeout(timer)
       reject(err)
     })

@@ -126,6 +126,8 @@ export function createUsdLauncher(deps: {
   const cancels = new Map<string, AbortController>()
   const launchRequests = new Map<string, string>()
   const launchIDs = new Map<string, string>()
+  // Conversations whose launch is waiting on the engine's installation.
+  const waitingInstall = new Set<string>()
   const lastError = new Map<string, string>()
   const launchingKeys = sharedLaunchingKeys()
   const stoppingOffers = sharedStoppingOffers()
@@ -158,7 +160,7 @@ export function createUsdLauncher(deps: {
       .map((offer) => ({ offerID: offer.offerID, label: offer.label }))
     return {
       installed,
-      installing: installInFlight() !== undefined && pending.has(sessionID),
+      installing: waitingInstall.has(sessionID),
       starting: pending.has(sessionID),
       launch_id: launchIDs.get(sessionID) ?? null,
       error: lastError.get(sessionID) ?? null,
@@ -230,11 +232,31 @@ export function createUsdLauncher(deps: {
     // A new try starts clean: the previous one's error is not this one's.
     lastError.delete(sessionID)
 
+    // A wrong scene is said before any download.
+    const explicit = input.scenePath?.trim()
+    const explicitPath = explicit
+      ? isAbsolute(explicit)
+        ? explicit
+        : resolve(projectDir || process.cwd(), explicit)
+      : ""
+    const sceneProblem = !explicitPath
+      ? null
+      : !USD_EXTENSIONS.has(extname(explicitPath).toLowerCase())
+        ? "Scene path must end with .usd, .usda, .usdc or .usdz."
+        : !existsSync(explicitPath) && !input.createNew
+          ? "Selected USD scene file does not exist."
+          : null
+    if (sceneProblem) {
+      lastError.set(sessionID, sceneProblem)
+      return { ok: false, error: sceneProblem }
+    }
+
     const runtimeDir = defaultRuntimeDir(env)
     const running = installInFlight()
     if (running || !resolveUsdPrevisBinary(env) || !hasValidRuntime(runtimeDir)) {
       // First launch: the engine and its NVIDIA runtime install themselves (one install for the whole daemon,
       // joined while it runs, even once its files start to appear). Stopping only stops this launch's wait.
+      waitingInstall.add(sessionID)
       const installed = await new Promise<{ outcome: string; detail?: string } | null>((done) => {
         const onAbort = () => done(null)
         if (effectiveSignal.aborted) return onAbort()
@@ -249,6 +271,7 @@ export function createUsdLauncher(deps: {
             done(result)
           })
       })
+      waitingInstall.delete(sessionID)
       if (!installed || disposed || effectiveSignal.aborted) return { ok: false, error: "Launch cancelled." }
       if (installed.outcome !== "installed") {
         const msg = installed.detail || "Installing the USD RTX engine failed."
@@ -265,23 +288,16 @@ export function createUsdLauncher(deps: {
 
     let scenePath: string
     let createIfMissing = false
-    if (typeof input.scenePath === "string" && input.scenePath.trim()) {
-      const raw = input.scenePath.trim()
-      scenePath = isAbsolute(raw) ? raw : resolve(projectDir || process.cwd(), raw)
-      const ext = extname(scenePath).toLowerCase()
-      if (!USD_EXTENSIONS.has(ext)) {
-        const msg = "Scene path must end with .usd, .usda, .usdc or .usdz."
-        lastError.set(sessionID, msg)
-        return { ok: false, error: msg }
-      }
+    if (explicitPath) {
+      scenePath = explicitPath
+      // Checked above; a scene removed during the install still opens as new only when asked.
       if (!existsSync(scenePath)) {
-        if (input.createNew) {
-          createIfMissing = true
-        } else {
+        if (!input.createNew) {
           const msg = "Selected USD scene file does not exist."
           lastError.set(sessionID, msg)
           return { ok: false, error: msg }
         }
+        createIfMissing = true
       }
     } else if (input.createNew) {
       scenePath = chooseNewScenePath(projectDir, env)
