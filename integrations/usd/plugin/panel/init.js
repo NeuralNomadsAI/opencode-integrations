@@ -75,6 +75,9 @@ async function sendInput(payload, wantRemoteState) {
     if (state?.offer_id && !req.expected_offer_id) {
       req.expected_offer_id = state.offer_id
     }
+    if (state?.instance_id && !req.expected_instance_id) {
+      req.expected_instance_id = state.instance_id
+    }
     const res = await codenomad.viewport.input(req)
     if (res?.direct) {
       // Direct native binary stream pushes frames and state asynchronously with zero HTTP overhead.
@@ -146,11 +149,13 @@ if (codenomad.viewport?.changed) {
     if (ev?.integration && ev.integration !== INTEGRATION) return
     if (ev?.state && typeof ev.state === "object") {
       const prevRev = state?.revision
-      const prevOfferId = state?.offer_id
+      const prevInstanceId = state?.instance_id
+      const sameInstance = !ev.state.instance_id || !prevInstanceId || ev.state.instance_id === prevInstanceId
+      const prevOfferId = sameInstance ? state?.offer_id : undefined
       state = Object.assign(prevOfferId && !ev.state.offer_id ? { offer_id: prevOfferId } : {}, ev.state)
       directActive = true
-      if (inspectorOpen && prevRev !== state.revision) {
-        void connectState(true)
+      if (!sameInstance || (inspectorOpen && prevRev !== state.revision)) {
+        void connectState(inspectorOpen)
       }
       return
     }
@@ -205,6 +210,7 @@ async function stopEngine() {
   try {
     const req = { integration: INTEGRATION, kind: "stop" }
     if (state?.offer_id) req.expected_offer_id = state.offer_id
+    if (state?.instance_id) req.expected_instance_id = state.instance_id
     await codenomad.viewport.input(req)
   } catch (_) {
     // Ignore transient disconnect while process exits.

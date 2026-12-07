@@ -819,8 +819,16 @@ fn classify_engine_error(msg: &str) -> RpcErr {
     }
 }
 
+pub fn instance_id() -> &'static str {
+    static INSTANCE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTANCE_ID
+        .get_or_init(|| format!("usd_{}", generate_hex_secret(8)))
+        .as_str()
+}
+
 pub fn context_json(snap: &EngineSnapshot, direct_stream: Option<&DirectStreamInfo>) -> Value {
     let mut obj = json!({
+        "instance_id": instance_id(),
         "document": sanitize_document_label(&snap.document),
         "scene_path": snap.scene_path,
         "unsaved": snap.unsaved,

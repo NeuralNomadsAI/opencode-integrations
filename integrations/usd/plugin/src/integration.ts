@@ -151,33 +151,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     now: deps.now,
     owns: (sessionID) => bindings.snapshot(sessionID),
   })
-  const resolveSessionDir = async (sessionID: string, signal?: AbortSignal): Promise<string | undefined> => {
-    if (sessionID && ctx.session?.get && !signal?.aborted) {
-      let timer: ReturnType<typeof setTimeout> | undefined
-      let onAbort: (() => void) | undefined
-      try {
-        const bounded = new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), 2_000)
-          onAbort = () => resolve(null)
-          signal?.addEventListener("abort", onAbort, { once: true })
-        })
-        const info = (await Promise.race([
-          ctx.session.get({ sessionID } as Parameters<typeof ctx.session.get>[0]),
-          bounded,
-        ])) as { directory?: unknown; location?: { directory?: unknown } } | null
-        if (!signal?.aborted) {
-          if (typeof info?.directory === "string" && info.directory) return info.directory
-          if (typeof info?.location?.directory === "string" && info.location.directory) return info.location.directory
-        }
-      } catch {
-        // Fall back to plugin context directory.
-      } finally {
-        clearTimeout(timer)
-        if (onAbort) signal?.removeEventListener("abort", onAbort)
-      }
-    }
-    return ctx.location?.directory
-  }
+  const locationDir = () => ctx.location?.directory
   const launcher = createUsdLauncher({
     env,
     registry,
@@ -225,8 +199,20 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
   // with the exact offer_id that answered.
   const readViewportState = async (input: unknown, signal?: AbortSignal): Promise<unknown> => {
     const payload = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>
-    const { sessionID, integration: _int, script_handle: _sh, expected_offer_id: _eo, ...params } = payload
+    const {
+      sessionID,
+      integration: _int,
+      script_handle: _sh,
+      expected_offer_id: _eo,
+      expected_instance_id: _ei,
+      ...params
+    } = payload
     if (typeof sessionID !== "string" || !sessionID) return { status: "unavailable" }
+    if (!registry.binding(sessionID)) {
+      const offers = registry.hosts().offers
+      const only = offers.length === 1 ? offers[0] : undefined
+      if (only && launcher.isReservedOffer(only.offerID)) return { status: "unavailable" }
+    }
     const context = {
       sessionID,
       agent: "panel",
@@ -257,7 +243,14 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     signal?: AbortSignal,
   ): Promise<unknown> => {
     const payload = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>
-    const { sessionID, integration: _int, script_handle: _sh, expected_offer_id: expectedOfferID, ...params } = payload
+    const {
+      sessionID,
+      integration: _int,
+      script_handle: _sh,
+      expected_offer_id: expectedOfferID,
+      expected_instance_id: _ei,
+      ...params
+    } = payload
     if (typeof sessionID !== "string" || !sessionID) return { status: "unavailable" }
     const callSignal = viewportSignal(signal)
     try {
@@ -303,14 +296,13 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     viewportState: async (input, context) => {
       const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
       const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
-      if (sessionID) {
-        const live = (await readViewportState(input, context?.signal)) as { status?: unknown } | null
-        if (live && live.status !== "unavailable") return live
-      }
-      const projectDir = await resolveSessionDir(sessionID, context?.signal)
+      if (!sessionID) return { status: "unavailable" }
+      const live = (await readViewportState(input, context?.signal)) as { status?: unknown } | null
+      if (live && live.status !== "unavailable") return live
+      if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
       return {
         status: "unavailable",
-        ...launcher.statusFor(sessionID, projectDir),
+        ...launcher.statusFor(sessionID, locationDir()),
       }
     },
     viewportFrame: (input, context) => callBoundViewport("viewport_frame", input, context?.signal),
@@ -320,7 +312,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       if (rec.kind === "launch") {
         if (!sessionID) return { status: "error", error: "Missing sessionID." }
         if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
-        const projectDir = await resolveSessionDir(sessionID, context?.signal)
+        const projectDir = locationDir()
         const launched = await launcher.start({
           sessionID,
           scenePath: typeof rec.scene === "string" ? rec.scene : undefined,
@@ -342,29 +334,24 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         const offerID = typeof rec.offer_id === "string" ? rec.offer_id : ""
         if (!sessionID || !offerID) return { status: "unavailable" }
         const authority = await bindings.snapshot(sessionID, context?.signal)
-        const attached =
-          authority && !context?.signal?.aborted && registry.current(authority)
-            ? registry.attach(offerID, sessionID, true)
-            : null
-        if (attached?.outcome === "attached") {
+        if (!authority || context?.signal?.aborted || !registry.current(authority)) return { status: "unavailable" }
+        const attached = registry.attach(offerID, sessionID, true)
+        if (attached.outcome === "attached") {
           await attachments.remember(sessionID)
           return callBoundViewport("context", { sessionID, expected_offer_id: offerID }, context?.signal)
         }
-        const projectDir = await resolveSessionDir(sessionID, context?.signal)
         return {
           status: "unavailable",
-          ...launcher.statusFor(sessionID, projectDir),
+          ...launcher.statusFor(sessionID, locationDir()),
         }
       }
       if (rec.kind === "stop") {
+        if (!sessionID || !(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
         const expectedOfferID = typeof rec.expected_offer_id === "string" ? rec.expected_offer_id : undefined
-        if (sessionID && (await verifyOwnership(sessionID, context?.signal))) {
-          await launcher.stop(sessionID, expectedOfferID)
-        }
-        const projectDir = await resolveSessionDir(sessionID, context?.signal)
+        await launcher.stop(sessionID, expectedOfferID)
         return {
           status: "unavailable",
-          ...launcher.statusFor(sessionID, projectDir),
+          ...launcher.statusFor(sessionID, locationDir()),
         }
       }
       if (rec.kind === "open_scene") {
@@ -469,12 +456,11 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         if (!(await verifyOwnership(context.sessionID, context.signal))) {
           throw new Error("This conversation's ownership is unverifiable: try again.")
         }
-        const projectDir = await resolveSessionDir(context.sessionID, context.signal)
         const launched = await launcher.start({
           sessionID: context.sessionID,
           scenePath: typeof args.path === "string" ? args.path : undefined,
           createNew: args.create_new === true,
-          projectDir,
+          projectDir: locationDir(),
           signal: context.signal,
           verifyOwnership: () => verifyOwnership(context.sessionID, context.signal),
         })

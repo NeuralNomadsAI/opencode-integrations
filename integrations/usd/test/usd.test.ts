@@ -371,6 +371,10 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
     assert.equal(staleCmd.status, "unavailable")
     assert.equal(host2Inputs, 0)
 
+    // Unowned sessions never receive project scenes or host offers in viewportState fallback.
+    const foreign = (await plugin.rpc("viewportState", { sessionID: "ses_foreign" })) as Record<string, unknown>
+    assert.deepEqual(foreign, { status: "unavailable" })
+
     // Bound session receives viewport_input when expected_offer_id matches.
     const boundCmd = (await plugin.rpc("viewportInput", {
       sessionID: "ses_other",

@@ -156,6 +156,28 @@ export function createHostSession(options: HostSessionOptions) {
 
   const unverifiable = () => new Error("This conversation's ownership is unverifiable: try again.")
 
+  const raceAbort = async <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> => {
+    if (signal.aborted) {
+      promise.catch(() => {})
+      throw unverifiable()
+    }
+    let onAbort: (() => void) | undefined
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_resolve, reject) => {
+          onAbort = () => reject(unverifiable())
+          signal.addEventListener("abort", onAbort, { once: true })
+        }),
+      ])
+    } catch (error) {
+      promise.catch(() => {})
+      throw error
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort)
+    }
+  }
+
   // The conversation's attached application. Without one, the only offered one, compatible and attached to no
   // conversation, attaches itself (spec FAM-5): checked against the ownership snapshot with no wait in between.
   const ticket = async (context: ToolContext): Promise<Ticket> => {
@@ -164,7 +186,8 @@ export function createHostSession(options: HostSessionOptions) {
     let bound = registry.binding(context.sessionID)
     // Its stored attachment first: the application it used before an OpenCode restart.
     if (!bound && attachments.has(context.sessionID)) {
-      await attachments.restore(context.sessionID)
+      await raceAbort(attachments.restore(context.sessionID), context.signal)
+      if (context.signal.aborted) throw unverifiable()
       bound = registry.binding(context.sessionID)
     }
     if (!bound) {
@@ -181,7 +204,7 @@ export function createHostSession(options: HostSessionOptions) {
       ) {
         if (registry.attach(only.offerID, context.sessionID).outcome === "attached") {
           bound = registry.binding(context.sessionID)
-          await attachments.remember(context.sessionID)
+          await raceAbort(attachments.remember(context.sessionID), context.signal)
         }
       }
       if (!bound) {
@@ -197,7 +220,7 @@ export function createHostSession(options: HostSessionOptions) {
         )
       }
     }
-    await options.attachMethod(context.sessionID)
+    await raceAbort(options.attachMethod(context.sessionID), context.signal)
     const current = registry.authority()
     const latest = current && !context.signal.aborted ? registry.binding(context.sessionID) : null
     if (

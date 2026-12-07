@@ -82,6 +82,14 @@ function chooseNewScenePath(projectDir: string | undefined, env: NodeJS.ProcessE
   return join(baseDir, `scene-${Date.now()}.usda`)
 }
 
+const LAUNCHING_KEYS_SYMBOL = Symbol.for("neuralnomads.usd.launchingKeys")
+
+function sharedLaunchingKeys(): Set<string> {
+  const store = globalThis as unknown as Record<symbol, Set<string> | undefined>
+  store[LAUNCHING_KEYS_SYMBOL] ??= new Set<string>()
+  return store[LAUNCHING_KEYS_SYMBOL]
+}
+
 export function createUsdLauncher(deps: {
   env: NodeJS.ProcessEnv
   registry: OfferRegistry
@@ -92,12 +100,21 @@ export function createUsdLauncher(deps: {
   const managed = new Map<string, ManagedProcess>()
   const starting = new Set<string>()
   const lastError = new Map<string, string>()
+  const launchingKeys = sharedLaunchingKeys()
+
+  const isReservedOffer = (offerID: string): boolean => {
+    if (typeof registry.offerIDForKey !== "function") return false
+    for (const key of launchingKeys) {
+      if (registry.offerIDForKey(key) === offerID) return true
+    }
+    return false
+  }
 
   const statusFor = (sessionID: string, projectDir: string | undefined): LauncherStatus => {
     const installed = inspectHost(env).kind === "found"
     const offers = registry
       .hosts()
-      .offers.filter((offer) => offer.protocol === "ok")
+      .offers.filter((offer) => offer.protocol === "ok" && !isReservedOffer(offer.offerID))
       .map((offer) => ({ offerID: offer.offerID, label: offer.label }))
     return {
       installed,
@@ -169,6 +186,7 @@ export function createUsdLauncher(deps: {
     lastError.delete(sessionID)
 
     const offerKey = `usd-managed-${randomBytes(8).toString("hex")}`
+    launchingKeys.add(offerKey)
     const args = ["--scene", scenePath, ...(createIfMissing ? ["--create-if-missing"] : [])]
 
     try {
@@ -222,7 +240,7 @@ export function createUsdLauncher(deps: {
         }
 
         const check = () => {
-          const matched = registry.offerIDForKey(offerKey)
+          const matched = typeof registry.offerIDForKey === "function" ? registry.offerIDForKey(offerKey) : null
           if (matched) finish(null, matched)
         }
         const onAbort = () => {
@@ -277,6 +295,7 @@ export function createUsdLauncher(deps: {
       lastError.set(sessionID, msg)
       return { ok: false, error: msg }
     } finally {
+      launchingKeys.delete(offerKey)
       starting.delete(sessionID)
     }
   }
@@ -295,7 +314,7 @@ export function createUsdLauncher(deps: {
         { timeoutMs: SHUTDOWN_RPC_TIMEOUT_MS },
       ).catch(() => {})
       const stillBound = registry.binding(sessionID)
-      if (stillBound && stillBound.offerID === bound.offerID && stillBound.scriptHandle === bound.scriptHandle) {
+      if (!stillBound || (stillBound.offerID === bound.offerID && stillBound.scriptHandle === bound.scriptHandle)) {
         await forgetAttachment(sessionID).catch(() => {})
         const afterForget = registry.binding(sessionID)
         if (afterForget && afterForget.offerID === bound.offerID && afterForget.scriptHandle === bound.scriptHandle) {
@@ -323,10 +342,21 @@ export function createUsdLauncher(deps: {
   }
 
   const dispose = async () => {
-    for (const sessionID of [...managed.keys()]) {
-      await stop(sessionID).catch(() => {})
+    for (const [sessionID, entry] of [...managed.entries()]) {
+      managed.delete(sessionID)
+      const bound = registry.binding(sessionID)
+      if (bound && entry.offerID && bound.offerID === entry.offerID) {
+        await stop(sessionID, entry.offerID).catch(() => {})
+      }
+      if (entry.child.exitCode === null && !entry.child.killed) {
+        try {
+          entry.child.kill()
+        } catch {
+          // Ignore already-exited child.
+        }
+      }
     }
   }
 
-  return { statusFor, start, stop, dispose }
+  return { statusFor, isReservedOffer, start, stop, dispose }
 }

@@ -391,7 +391,7 @@ export function createOfferRegistry(options: OfferRegistryOptions): OfferRegistr
 
 // Bumped when the registry's shape changes; a newer generation replaces an
 // older one, whose offers come back with the next renewal (OFFER_RENEW_MS).
-const REGISTRY_GENERATION = 2
+const REGISTRY_GENERATION = 3
 
 type RegistrySlot = { generation: number; registry: OfferRegistry }
 
