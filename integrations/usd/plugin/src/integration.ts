@@ -394,28 +394,14 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
           projectDir,
           verifyOwnership: () => verifyOwnership(sessionID),
         })
-        const budget = panelBudget(context?.signal)
-        // This request's own answer (a refusal comes at once), or the conversation's launch still running.
-        const launched = await Promise.race([
-          launch,
-          launcher.waitForLaunch(sessionID, LAUNCH_WAIT_MS, budget).then(() => null),
-        ])
-        if (!launched) {
-          if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
-          return { status: "unavailable", ...launcher.statusFor(sessionID, projectDir) }
-        }
-        if (!launched.ok) {
-          if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
-          return {
-            status: "unavailable",
-            ...launcher.statusFor(sessionID, projectDir),
-            error: launched.error,
-          }
-        }
-        // Only viewportState hands out the stream endpoint.
-        return withoutStream(
-          await callBoundViewport("context", { sessionID, expected_offer_id: launched.offerID }, budget),
-        )
+        // Answered at once with the launch's status (starting or installing, its ID for Cancel), or the refusal
+        // that is already settled; the panel then follows the launch through viewportState.
+        const refused = await Promise.race([launch, Promise.resolve(null)])
+        const status = launcher.statusFor(sessionID, projectDir)
+        if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
+        return refused && !refused.ok
+          ? { status: "unavailable", ...status, error: refused.error }
+          : { status: "unavailable", ...status }
       }
       if (rec.kind === "cancel_launch") {
         if (!sessionID || !(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }

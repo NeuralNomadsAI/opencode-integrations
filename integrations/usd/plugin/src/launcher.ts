@@ -184,9 +184,11 @@ export function createUsdLauncher(deps: {
     const running = pending.get(input.sessionID)
     if (running) {
       // The same request joins it; another scene must wait for it rather than be reported as opened.
-      return launchRequests.get(input.sessionID) === request
-        ? running
-        : Promise.resolve({ ok: false, error: "USD RTX is already starting another scene." })
+      if (launchRequests.get(input.sessionID) === request) return running
+      // Kept as the conversation's error, so the panel still shows it while the first launch goes on.
+      const error = "USD RTX is already starting another scene."
+      lastError.set(input.sessionID, error)
+      return Promise.resolve({ ok: false, error })
     }
     launchRequests.set(input.sessionID, request)
     // Stop cancels this launch, wherever it stands; the panel's Cancel names it by its ID.
@@ -225,6 +227,11 @@ export function createUsdLauncher(deps: {
 
   const launchOnce = async (input: LaunchInput): Promise<LaunchResult> => {
     const { sessionID, projectDir, signal, verifyOwnership } = input
+    // Another host attached since `before` wins; the previous one merely stopping or detaching does not.
+    const hostAttachedSince = (before: ReturnType<OfferRegistry["binding"]>) => {
+      const now = registry.binding(sessionID)
+      return !!now && (now.offerID !== before?.offerID || now.scriptHandle !== before?.scriptHandle)
+    }
     const effectiveSignal = signal ? AbortSignal.any([signal, disposeController.signal]) : disposeController.signal
     if (disposed || effectiveSignal.aborted) {
       return { ok: false, error: "Launch cancelled." }
@@ -335,6 +342,8 @@ export function createUsdLauncher(deps: {
       ) {
         throw new Error("Launch cancelled or conversation ownership changed.")
       }
+      // A host attached meanwhile (e.g. during the install) wins before any engine starts or scene is written.
+      if (hostAttachedSince(before)) throw new Error("Another USD RTX host was attached while this one was starting.")
 
       const child = spawn(binary, args, {
         cwd: projectDir && existsSync(projectDir) ? projectDir : undefined,
@@ -437,9 +446,7 @@ export function createUsdLauncher(deps: {
         killChild()
         throw new Error("Launch cancelled or conversation ownership changed.")
       }
-      // Another host attached meanwhile wins; the previous one merely stopping or detaching does not.
-      const now = registry.binding(sessionID)
-      if (now && (now.offerID !== before?.offerID || now.scriptHandle !== before?.scriptHandle)) {
+      if (hostAttachedSince(before)) {
         killChild()
         throw new Error("Another USD RTX host was attached while this one was starting.")
       }

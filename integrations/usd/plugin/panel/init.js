@@ -74,20 +74,27 @@ async function connectState(includeTree) {
     } else {
       state = null
       directActive = false
-      launcher = {
-        installed: next.installed !== false,
-        installing: !!next.installing,
-        starting: !!next.starting,
-        launch_id: typeof next.launch_id === "string" ? next.launch_id : null,
-        error: typeof next.error === "string" ? next.error : null,
-        offers: Array.isArray(next.offers) ? next.offers : [],
-        scenes: Array.isArray(next.scenes) ? next.scenes : [],
-      }
+      applyLauncher(next)
+      // Whatever read finds a launch in progress starts following it (one loop per visit).
+      if (launcher.starting) void followLaunch(includeTree, targetVisit)
     }
     return true
   } catch (_) {
-    // Keep last known state on transient hiccup.
-    return false
+    // Keep last known state on transient hiccup; a superseded read decides nothing.
+    return seq !== stateSeq || visit !== targetVisit ? null : false
+  }
+}
+
+// The launcher status a reply carries (no host here).
+function applyLauncher(reply) {
+  launcher = {
+    installed: reply.installed !== false,
+    installing: !!reply.installing,
+    starting: !!reply.starting,
+    launch_id: typeof reply.launch_id === "string" ? reply.launch_id : null,
+    error: typeof reply.error === "string" ? reply.error : null,
+    offers: Array.isArray(reply.offers) ? reply.offers : [],
+    scenes: Array.isArray(reply.scenes) ? reply.scenes : [],
   }
 }
 
@@ -289,10 +296,8 @@ async function refresh(includeTree) {
   for (let i = 0; i < 3 && visit === targetVisit && answered === false; i++) {
     answered = await connectState(includeTree)
   }
-  // Superseded (null): the newer read and its caller decide what is shown.
-  if (answered === null) return
-  if (!answered && visit === targetVisit && !state) return unanswered()
-  await followLaunch(includeTree, targetVisit)
+  // Superseded (null): the newer read and its caller decide what is shown. A read that finds a launch follows it.
+  if (answered === false && visit === targetVisit && !state) unanswered()
 }
 
 async function launchEngine(opts) {
@@ -303,34 +308,14 @@ async function launchEngine(opts) {
   try {
     const res = await codenomad.viewport.input(Object.assign({ integration: INTEGRATION, kind: "launch" }, opts || {}))
     if (visit !== targetVisit) return
-    // Neither starting nor failed (the engine is up but its first read did not answer): ask for the state.
-    if (res && res.status === "unavailable" && !res.starting && typeof res.error !== "string") {
-      // Neither starting nor refused (or a bare reply): the state says where it stands.
-      await refresh(inspectorOpen)
-    } else if (res && res.status === "unavailable") {
-      // A refused second scene still reports the launch in progress, which keeps being followed.
-      const starting = !!res.starting
-      launcher = {
-        installed: res.installed !== false,
-        installing: !!res.installing,
-        starting,
-        launch_id: typeof res.launch_id === "string" ? res.launch_id : null,
-        error:
-          typeof res.error === "string"
-            ? res.error
-            : starting
-              ? null
-              : label("Failed to start USD RTX.", "Échec du démarrage."),
-        offers: Array.isArray(res.offers) ? res.offers : [],
-        scenes: Array.isArray(res.scenes) ? res.scenes : [],
-      }
+    // The reply carries the launch's status (starting or installing, its ID) or a refusal: shown at once. Then
+    // the state says where it stands, follows the launch, and says when nothing answers.
+    if (res && typeof res === "object" && "installed" in res) {
       state = null
       directActive = false
-      await followLaunch(inspectorOpen, targetVisit)
-    } else {
-      // Started, or its own answer lost: the state says where it stands (and says when nothing answers).
-      await refresh(inspectorOpen)
+      applyLauncher(res)
     }
+    await refresh(inspectorOpen)
   } catch (err) {
     if (visit === targetVisit) {
       launcher.error = String(err?.message || err || label("Failed to start USD RTX.", "Échec du démarrage."))
@@ -619,6 +604,8 @@ function renderLauncher() {
         ]),
       ),
     )
+    // E.g. another scene refused while this launch goes on.
+    if (launcher.error) children.push(ui.text(launcher.error))
     return ui.col({ gap: 6, pad: 12 }, children)
   }
 
