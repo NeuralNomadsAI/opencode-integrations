@@ -176,6 +176,8 @@ export function createUsdLauncher(deps: {
     projectDir?: string
     signal?: AbortSignal
     verifyOwnership?: () => Promise<boolean>
+    // Whether this launch may install the engine when it is missing (a panel click may; see the agent tool).
+    installAllowed?: boolean
   }
 
   // A second launch for the same conversation joins the one in flight.
@@ -248,13 +250,15 @@ export function createUsdLauncher(deps: {
         ? explicit
         : resolve(projectDir || process.cwd(), explicit)
       : ""
+    // One stat, never throwing: a file removed meanwhile reads as missing.
+    const found = explicitPath ? statSync(explicitPath, { throwIfNoEntry: false }) : undefined
     const sceneProblem = !explicitPath
       ? null
       : !USD_EXTENSIONS.has(extname(explicitPath).toLowerCase())
         ? "Scene path must end with .usd, .usda, .usdc or .usdz."
-        : existsSync(explicitPath) && !statSync(explicitPath).isFile()
+        : found && !found.isFile()
           ? "Selected USD scene is not a file."
-          : !existsSync(explicitPath) && !input.createNew
+          : !found && !input.createNew
             ? "Selected USD scene file does not exist."
             : null
     if (sceneProblem) {
@@ -265,6 +269,12 @@ export function createUsdLauncher(deps: {
     const runtimeDir = defaultRuntimeDir(env)
     const running = installInFlight()
     if (running || !resolveUsdPrevisBinary(env) || !hasValidRuntime(runtimeDir)) {
+      // A caller that was not allowed to install (the agent without its install permission) gets no install.
+      if (input.installAllowed === false) {
+        const msg = "The USD RTX engine is not installed: installing it needs the install permission."
+        lastError.set(sessionID, msg)
+        return { ok: false, error: msg }
+      }
       // First launch: the engine and its NVIDIA runtime install themselves (one install for the whole daemon,
       // joined while it runs, even once its files start to appear). Stopping only stops this launch's wait.
       waitingInstall.add(sessionID)

@@ -33,7 +33,7 @@ function label(en, fr) {
   return isFr() ? fr : en
 }
 
-async function connectState(includeTree) {
+async function connectState(includeTree, inFollow) {
   if (!codenomad.viewport) return
   const seq = ++stateSeq
   const targetVisit = visit
@@ -75,8 +75,9 @@ async function connectState(includeTree) {
       state = null
       directActive = false
       applyLauncher(next)
-      // Whatever read finds a launch in progress starts following it (one loop per visit).
-      if (launcher.starting) void followLaunch(includeTree, targetVisit)
+      // Whatever read finds a launch in progress starts following it (one loop per visit); the loop's own reads
+      // do not re-arm it.
+      if (launcher.starting && !inFollow) void followLaunch(includeTree, targetVisit)
     }
     return true
   } catch (_) {
@@ -264,7 +265,7 @@ async function followLaunch(includeTree, targetVisit) {
     let failures = 0
     while (!state && visit === targetVisit && (launcher.starting || wasStarting) && failures < 3) {
       wasStarting = launcher.starting
-      const read = await connectState(includeTree)
+      const read = await connectState(includeTree, true)
       // Superseded: the newer read decides (and follows the launch again if it still runs).
       if (read === null) break
       failures = read === false ? failures + 1 : 0
@@ -276,8 +277,11 @@ async function followLaunch(includeTree, targetVisit) {
   if (followAgain && visit === targetVisit && !state && launcher.starting) void followLaunch(includeTree, targetVisit)
 }
 
-// Said rather than left on "Installing…" or the idle launcher: a launch may well go on, Refresh shows where it is.
+// Said rather than left on "Installing…", the idle launcher or a frozen picture with live-looking controls: a launch
+// or a host may well go on, Refresh shows where it stands.
 function unanswered() {
+  state = null
+  directActive = false
   launcher = Object.assign({}, launcher, {
     starting: false,
     installing: false,
@@ -307,7 +311,7 @@ async function refresh(includeTree) {
     answered = await connectState(includeTree)
   }
   // Superseded (null): the newer read and its caller decide what is shown. A read that finds a launch follows it.
-  if (answered === false && visit === targetVisit && !state) unanswered()
+  if (answered === false && visit === targetVisit) unanswered()
 }
 
 async function launchEngine(opts) {

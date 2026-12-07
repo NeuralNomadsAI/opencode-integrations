@@ -556,6 +556,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
           projectDir: locationDir(),
           signal: context.signal,
           verifyOwnership: () => verifyOwnership(context.sessionID, context.signal),
+          installAllowed,
         })
         if (!launched.ok) throw new Error(launched.error)
         return json(launched)
