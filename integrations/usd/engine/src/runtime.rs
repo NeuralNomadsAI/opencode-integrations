@@ -113,9 +113,12 @@ pub fn install_runtime(dest: &Path) -> Result<RuntimePaths> {
 /// Extracts into `<dir>.partial` and renames it to `dir` only once complete: an interrupted install (timeout,
 /// crash) never leaves a part that the next try would take for installed.
 fn install_part(url: &str, zip_path: &Path, dir: &Path) -> Result<()> {
-    let partial = dir.with_extension("partial");
+    // Per process: two installs into the same folder never share an archive or a partial part.
+    let pid = std::process::id();
+    let zip_path = zip_path.with_extension(format!("{pid}.zip"));
+    let partial = dir.with_extension(format!("partial-{pid}"));
     let _ = std::fs::remove_dir_all(&partial);
-    download_and_extract(url, zip_path, &partial)?;
+    download_and_extract(url, &zip_path, &partial)?;
     let _ = std::fs::remove_dir_all(dir);
     std::fs::rename(&partial, dir).with_context(|| format!("installation de {}", dir.display()))
 }

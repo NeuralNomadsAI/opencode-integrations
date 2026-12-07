@@ -160,16 +160,6 @@ jobs:
           registry-url: https://registry.npmjs.org
       - run: npm ci
       - run: npm run build
-      - id: published
-        name: Check whether this version is already on npm
-        env:
-          INTEGRATION: ${{ inputs.integration }}
-        run: |
-          name=$(node -p "require('./integrations/$INTEGRATION/plugin/package.json').name")
-          version=$(node -p "require('./integrations/$INTEGRATION/plugin/package.json').version")
-          if npm view "$name@$version" version > /dev/null 2>&1; then
-            echo "done=true" >> "$GITHUB_OUTPUT"
-          fi
       - id: payload
         name: Locate the host payload
         env:
@@ -194,8 +184,6 @@ jobs:
         with:
           subject-path: ${{ runner.temp }}/usd-assets/usd-previs-*
       - name: Create the integration release
-        # Once npm has this version, its release is complete (it is made first): a rerun leaves both alone.
-        if: steps.published.outputs.done != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.integration }}-v${{ needs.verify.outputs.version }}
@@ -210,16 +198,22 @@ jobs:
             (cd "$RUNNER_TEMP/usd-assets" && sha256sum usd-previs-* > SHA256SUMS.txt)
             assets+=("$RUNNER_TEMP/usd-assets/usd-previs-windows-x86_64.exe" "$RUNNER_TEMP/usd-assets/usd-previs-linux-x86_64" "$RUNNER_TEMP/usd-assets/SHA256SUMS.txt")
           fi
-          # npm is published last: while it is not, no user depends on this release yet, so one left behind by an
-          # interrupted run is replaced whole (never patched asset by asset).
+          # A release is never deleted or patched here. On a rerun, one that already holds every asset, fully
+          # uploaded and published, is reused; anything else stops the run for a maintainer to look at.
           if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release delete "$TAG" --yes --cleanup-tag
+            ready=$(gh release view "$TAG" --json isDraft,assets --jq 'select(.isDraft | not) | .assets[] | select(.state == "uploaded" and .size > 0) | .name')
+            for asset in "${assets[@]}"; do
+              if ! grep -qxF "$(basename "$asset")" <<< "$ready"; then
+                echo "::error::Release $TAG exists but lacks $(basename "$asset"); delete it by hand, then rerun."
+                exit 1
+              fi
+            done
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest=false "${assets[@]}"
           fi
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest=false "${assets[@]}"
       # Last, so a published plugin never points at release assets that do not exist yet.
       # Trusted publishing (OIDC): no npm token exists; provenance is attached.
       - name: Publish
-        if: steps.published.outputs.done != 'true'
         env:
           INTEGRATION: ${{ inputs.integration }}
           DIST_TAG: ${{ inputs.dist-tag }}

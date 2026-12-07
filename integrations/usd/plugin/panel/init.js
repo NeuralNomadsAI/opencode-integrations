@@ -269,10 +269,10 @@ async function followLaunch(includeTree, targetVisit) {
 }
 
 // Stops this conversation's launch from waiting (an install shared with others goes on).
-async function cancelLaunch() {
+async function cancelLaunch(launchId) {
   if (!codenomad.viewport) return
   try {
-    await codenomad.viewport.input({ integration: INTEGRATION, kind: "cancel_launch", launch_id: launcher.launch_id })
+    await codenomad.viewport.input({ integration: INTEGRATION, kind: "cancel_launch", launch_id: launchId })
   } catch (_) {
     // The next state read shows where it stands.
   }
@@ -319,6 +319,13 @@ async function launchEngine(opts) {
       await followLaunch(inspectorOpen, targetVisit)
     } else {
       await refresh(inspectorOpen)
+      // The launch's own answer was lost and no read shows it: said, since it may still be running.
+      if (!res && visit === targetVisit && !state && !launcher.starting && !launcher.error) {
+        launcher.error = label(
+          "Lost track of the launch. Refresh to see where it stands.",
+          "Suivi du lancement perdu. Actualisez pour voir où il en est.",
+        )
+      }
     }
   } catch (err) {
     if (visit === targetVisit) {
@@ -587,6 +594,8 @@ function renderLauncher() {
   const children = [ui.text(label("USD RTX", "USD RTX"))]
 
   if (busy) {
+    // Cancel names the launch shown when it was drawn, not whatever is current at the click.
+    const shownLaunch = launcher.launch_id
     children.push(
       ui.text(
         launcher.installing
@@ -599,7 +608,9 @@ function renderLauncher() {
         { gap: 6 },
         compact([
           // Offered once the server reports the launch, so there is always something to cancel.
-          launcher.starting ? ui.button(label("Cancel", "Annuler"), { onPress: () => void cancelLaunch() }) : null,
+          launcher.starting
+            ? ui.button(label("Cancel", "Annuler"), { onPress: () => void cancelLaunch(shownLaunch) })
+            : null,
           launching ? null : ui.button(label("Refresh", "Actualiser"), { onPress: () => void refresh(false) }),
         ]),
       ),
