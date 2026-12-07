@@ -299,6 +299,13 @@ async function launchEngine(opts) {
     // Neither starting nor failed (the engine is up but its first read did not answer): ask for the state.
     if (res && res.status === "unavailable" && !res.starting && typeof res.error !== "string") {
       await refresh(inspectorOpen)
+      // A bare reply (no launcher status) and no read since: the launch may still run, so it is said.
+      if (!("installed" in res) && visit === targetVisit && !state && !launcher.starting && !launcher.error) {
+        launcher.error = label(
+          "Lost track of the launch. Refresh to see where it stands.",
+          "Suivi du lancement perdu. Actualisez pour voir où il en est.",
+        )
+      }
     } else if (res && res.status === "unavailable") {
       const starting = !!res.starting && !res.error
       launcher = {
