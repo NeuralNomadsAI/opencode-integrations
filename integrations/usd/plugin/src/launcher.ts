@@ -401,13 +401,13 @@ export function createUsdLauncher(deps: {
         }
       }
     }
-    // Without a target, stop this conversation's engines no conversation can reach any more (offer gone or
-    // never advertised); engines still offered may be attached elsewhere.
+    // Unbound, this conversation only stops engines no conversation can reach any more (offer gone or never
+    // advertised): an engine still offered may now be attached to another conversation.
     const offered = new Set(registry.hosts().offers.map((offer) => offer.offerID))
     for (const [offerKey, entry] of managed) {
       if (entry.sessionID !== sessionID) continue
-      const target = targetOfferID ? entry.offerID === targetOfferID : !entry.offerID || !offered.has(entry.offerID)
-      if (!target) continue
+      if (targetOfferID && entry.offerID !== targetOfferID) continue
+      if (!bound && entry.offerID && offered.has(entry.offerID)) continue
       managed.delete(offerKey)
       if (entry.child.exitCode === null && !entry.child.killed) {
         setTimeout(() => {
