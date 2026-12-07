@@ -198,11 +198,15 @@ jobs:
             (cd "$RUNNER_TEMP/usd-assets" && sha256sum usd-previs-* > SHA256SUMS.txt)
             assets+=("$RUNNER_TEMP/usd-assets/usd-previs-windows-x86_64.exe" "$RUNNER_TEMP/usd-assets/usd-previs-linux-x86_64" "$RUNNER_TEMP/usd-assets/SHA256SUMS.txt")
           fi
-          # A rerun completes a release an interrupted run left behind (assets replaced, published).
+          # A rerun completes a release an interrupted run left behind: only its missing assets are uploaded (a
+          # present one is never deleted), then it is published.
           if gh release view "$TAG" > /dev/null 2>&1; then
-            if [ "${#assets[@]}" -gt 0 ]; then
-              gh release upload "$TAG" --clobber "${assets[@]}"
-            fi
+            present=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            for asset in "${assets[@]}"; do
+              if ! grep -qxF "$(basename "$asset")" <<< "$present"; then
+                gh release upload "$TAG" "$asset"
+              fi
+            done
             gh release edit "$TAG" --draft=false
           else
             gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest=false "${assets[@]}"

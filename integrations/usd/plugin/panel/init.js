@@ -43,8 +43,14 @@ async function connectState(includeTree) {
       include_tree: !!includeTree,
     })
     if (seq !== stateSeq || visit !== targetVisit) return true
-    // No answer at all (a transport error) is a failed read, not a state.
+    // No answer at all (a transport error) is a failed read. A bare "unavailable" without launcher status (a
+    // refused or failed call) still means no host here, but says nothing about a launch in progress.
     if (!next || typeof next !== "object") return false
+    if (next.status === "unavailable" && !("installed" in next)) {
+      state = null
+      directActive = false
+      return false
+    }
     if (next.status !== "unavailable") {
       state = next
       launcher.error = null
@@ -263,7 +269,10 @@ async function cancelLaunch() {
 
 async function refresh(includeTree) {
   const targetVisit = visit
-  await connectState(includeTree)
+  // A few tries: coming back to a conversation mid-launch, one failed read must not hide the launch.
+  for (let i = 0; i < 3 && visit === targetVisit; i++) {
+    if (await connectState(includeTree)) break
+  }
   await followLaunch(includeTree, targetVisit)
 }
 
@@ -576,7 +585,8 @@ function renderLauncher() {
       ui.row(
         { gap: 6 },
         compact([
-          ui.button(label("Cancel", "Annuler"), { onPress: () => void cancelLaunch() }),
+          // Offered once the server reports the launch, so there is always something to cancel.
+          launcher.starting ? ui.button(label("Cancel", "Annuler"), { onPress: () => void cancelLaunch() }) : null,
           launching ? null : ui.button(label("Refresh", "Actualiser"), { onPress: () => void refresh(false) }),
         ]),
       ),
