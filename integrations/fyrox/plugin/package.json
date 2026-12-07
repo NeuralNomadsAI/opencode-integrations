@@ -1,6 +1,6 @@
 {
   "name": "@neuralnomads/opencode-fyrox",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "OpenCode for Fyrox: lets OpenCode build games in the Fyrox editor, reading and changing scenes through reflection with the editor's undo, compiling the game and running it, through an authenticated local editor plugin.",
   "license": "MIT",
   "type": "module",
@@ -61,8 +61,8 @@
       "protocol": 1,
       "range": "^0.1.0",
       "appVersions": ">=2.0 <3",
-      "payload": "host/fyrox/opencode_link-0.1.1.zip",
-      "sha256": "821344ba80dfe3a41f50833cd736f1cd950e4e730fbea15abd175c213f8160f6"
+      "payload": "host/fyrox/opencode_link-0.1.2.zip",
+      "sha256": "da80e593e5cb4b1c22a26922d148a55fd0bb5b35bd326a33123be5d1b76f5cbb"
     }
   }
 }

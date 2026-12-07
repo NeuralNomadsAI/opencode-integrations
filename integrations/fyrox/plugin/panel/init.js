@@ -10,14 +10,19 @@ let state = null
 let tree = null
 let treeOpen = false
 let dragging = false
+// Numbers each state request: only the latest one, for the conversation it was sent for, is applied.
+let stateSeq = 0
 
 const fr = () => typeof ctx.locale === "string" && ctx.locale.toLowerCase().startsWith("fr")
 const label = (en, french) => (fr() ? french : en)
 
 async function refresh() {
   if (!codenomad.viewport) return
+  const seq = ++stateSeq
+  const session = ctx?.sessionId
   try {
     const next = await codenomad.viewport.state({ integration: INTEGRATION, include_tree: treeOpen })
+    if (seq !== stateSeq || ctx?.sessionId !== session) return
     state = next && next.status !== "unavailable" ? next : null
     if (state && treeOpen) tree = state.tree || null
     if (state && !state.direct_stream) await codenomad.viewport.frame({ integration: INTEGRATION })
@@ -60,7 +65,10 @@ function onPress(ev) {
 codenomad.contextChanged.Connect((next) => {
   const session = ctx?.sessionId
   ctx = next || ctx
-  if (ctx.sessionId !== session) void refresh()
+  if (ctx.sessionId === session) return
+  state = null
+  tree = null
+  void refresh()
 })
 
 codenomad.viewport?.changed?.Connect((ev) => {
