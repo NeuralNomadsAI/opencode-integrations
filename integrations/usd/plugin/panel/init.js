@@ -18,7 +18,7 @@ let stateSeq = 0
 // Bumped on each conversation switch: a reply from an earlier visit (even of the same conversation) is ignored.
 let visit = 0
 let earlyPush = null
-// A launch whose reply was lost: the next read that decides says it (or finds the state explains it).
+// A launch whose reply was lost: said until a read finds a launch or a host, a new launch, or another conversation.
 let lostLaunch = null
 let dragging = false
 let dragMode = "orbit"
@@ -80,9 +80,10 @@ async function connectState(includeTree, inFollow) {
       state = null
       directActive = false
       applyLauncher(next)
-      // A lost launch reply is said unless this state explains where things stand (a launch, its own error).
-      if (lostLaunch && !launcher.starting && !launcher.error) launcher.error = lostLaunch
-      lostLaunch = null
+      // A lost launch reply is said by every idle read until a state explains where things stand (a launch found,
+      // a host); the state's own error comes first.
+      if (launcher.starting) lostLaunch = null
+      else if (lostLaunch && !launcher.error) launcher.error = lostLaunch
       // Whatever read finds a launch in progress starts following it (one loop per visit); the loop's own reads
       // do not re-arm it.
       if (launcher.starting && !inFollow) void followLaunch(includeTree, targetVisit)
@@ -298,7 +299,6 @@ function unanswered() {
   state = null
   directActive = false
   launcher = Object.assign({}, launcher, { starting: false, installing: false, error: lostLaunch || UNANSWERED() })
-  lostLaunch = null
 }
 const UNANSWERED = () =>
   label(

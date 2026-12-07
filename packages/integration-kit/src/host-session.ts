@@ -135,6 +135,8 @@ export function createHostSession(options: HostSessionOptions) {
       if (!status.busy) return null
       return `${appName} is still running ${status.running ?? "a request"} (${status.seconds ?? "?"} s so far): it goes on in ${appName}, nothing is lost. ${app}_context answers once it has finished; read it before acting again.`
     } catch {
+      // The caller gave up: nothing is known about the host.
+      if (signal.aborted) return null
       return `${appName} does not answer: its process ${host.pid} runs, but ${texts.part} answered nothing within ${STATUS_TIMEOUT_MS / 1_000} s (frozen?).`
     }
   }
