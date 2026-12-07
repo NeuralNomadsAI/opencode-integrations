@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { type Dirent, existsSync, readdirSync, statSync } from "node:fs"
+import { closeSync, type Dirent, existsSync, openSync, readdirSync, statSync } from "node:fs"
 import { extname, isAbsolute, join, relative, resolve } from "node:path"
 
 import {
@@ -250,11 +250,13 @@ export function createUsdLauncher(deps: {
         ? explicit
         : resolve(projectDir || process.cwd(), explicit)
       : ""
-    // One stat: a file removed meanwhile reads as missing, an unreadable or malformed path as a problem.
+    // One stat, then an actual open of an existing file (metadata alone does not prove its contents readable): a
+    // file removed meanwhile reads as missing, an unreadable or malformed path as a problem, before any download.
     let found: ReturnType<typeof statSync> | undefined
     let unreadable = false
     try {
       found = explicitPath ? statSync(explicitPath, { throwIfNoEntry: false }) : undefined
+      if (found?.isFile()) closeSync(openSync(explicitPath, "r"))
     } catch {
       unreadable = true
     }
@@ -275,15 +277,16 @@ export function createUsdLauncher(deps: {
     }
 
     const runtimeDir = defaultRuntimeDir(env)
+    const running = installInFlight()
     const missing = !resolveUsdPrevisBinary(env) || !hasValidRuntime(runtimeDir)
-    // A caller that was not allowed to install (the agent without its install permission) gets no install: a
-    // missing engine is refused, an installed one launches without joining an install in flight.
-    if (missing && input.installAllowed === false) {
+    // A caller not allowed to install (the agent without its install permission) starts no install: it joins one
+    // in flight (its files may still be written), and a missing engine with none running is refused.
+    if (!running && missing && input.installAllowed === false) {
       const msg = "The USD RTX engine is not installed: installing it needs the install permission."
       lastError.set(sessionID, msg)
       return { ok: false, error: msg }
     }
-    if (missing || (installInFlight() && input.installAllowed !== false)) {
+    if (running || missing) {
       // First launch: the engine and its NVIDIA runtime install themselves (one install for the whole daemon,
       // joined while it runs, even once its files start to appear). Stopping only stops this launch's wait.
       waitingInstall.add(sessionID)
@@ -291,8 +294,9 @@ export function createUsdLauncher(deps: {
         const onAbort = () => done(null)
         if (effectiveSignal.aborted) return onAbort()
         effectiveSignal.addEventListener("abort", onAbort, { once: true })
-        // Always through the integration's own handler (WSL refusal), which joins an install in flight.
-        install()
+        // Always through the integration's own handler (WSL refusal), which joins an install in flight; a caller
+        // not allowed to install only joins the running one.
+        ;(input.installAllowed === false && running ? running : install())
           .catch((error: unknown) => ({
             outcome: "failed",
             detail: error instanceof Error ? error.message : String(error),

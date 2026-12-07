@@ -47,11 +47,8 @@ async function connectState(includeTree, inFollow) {
     // No answer at all (a transport error) is a failed read. A bare "unavailable" without launcher status (a
     // refused or failed call) still means no host here, but says nothing about a launch in progress.
     if (!next || typeof next !== "object") return false
-    if (next.status === "unavailable" && !("installed" in next)) {
-      state = null
-      directActive = false
-      return false
-    }
+    // The host shown stays until the retries fail too (then `unanswered` clears it).
+    if (next.status === "unavailable" && !("installed" in next)) return false
     if (next.status !== "unavailable") {
       state = next
       launcher.error = null
@@ -295,12 +292,14 @@ function unanswered() {
 // Stops this conversation's launch from waiting (an install shared with others goes on).
 async function cancelLaunch(launchId) {
   if (!codenomad.viewport) return
+  const targetVisit = visit
   try {
     await codenomad.viewport.input({ integration: INTEGRATION, kind: "cancel_launch", launch_id: launchId })
   } catch (_) {
     // The next state read shows where it stands.
   }
-  await refresh(false)
+  // Another conversation shown meanwhile reads its own state.
+  if (visit === targetVisit) await refresh(false)
 }
 
 async function refresh(includeTree) {
