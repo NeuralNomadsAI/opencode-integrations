@@ -120,13 +120,14 @@ export function createHostSession(options: HostSessionOptions) {
   // A call that failed, timed out or was refused as busy: what the application is doing. Its crash report
   // (written since this conversation reached that process), the process gone, or the request its main thread runs
   // now (the status method answers off the main thread).
-  const diagnose = async (sessionID: string, bound: HostBinding, code: string) => {
+  // Within the caller's own deadline (its signal).
+  const diagnose = async (sessionID: string, bound: HostBinding, code: string, signal: AbortSignal) => {
     const host = reached.get(sessionID)
     if (!host || wsl()) return null
     const closed = crash.closedMessage(host, isAlive)
     if (closed || code === "unreachable" || !bound.methods.includes("status")) return closed
     try {
-      const status = (await requestHost(bound.endpoint, "status", {}, { timeoutMs: STATUS_TIMEOUT_MS })) as {
+      const status = (await requestHost(bound.endpoint, "status", {}, { signal, timeoutMs: STATUS_TIMEOUT_MS })) as {
         busy?: boolean
         running?: string
         seconds?: number
@@ -287,7 +288,7 @@ export function createHostSession(options: HostSessionOptions) {
       if (crashed) throw new Error(crashed)
       const said =
         error instanceof HostError && ["unreachable", "timeout", "busy"].includes(error.code)
-          ? await diagnose(context.sessionID, bound, error.code)
+          ? await diagnose(context.sessionID, bound, error.code, context.signal)
           : null
       throw said ? new Error(said) : options.hostError(error)
     } finally {

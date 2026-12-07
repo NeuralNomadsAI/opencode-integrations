@@ -18,6 +18,8 @@ let stateSeq = 0
 // Bumped on each conversation switch: a reply from an earlier visit (even of the same conversation) is ignored.
 let visit = 0
 let earlyPush = null
+// A launch whose reply was lost: the next read that decides says it (or finds the state explains it).
+let lostLaunch = null
 let dragging = false
 let dragMode = "orbit"
 
@@ -52,6 +54,7 @@ async function connectState(includeTree, inFollow) {
     if (next.status !== "unavailable") {
       state = next
       launcher.error = null
+      lostLaunch = null
       directActive = !!(next.direct_stream || next.direct_shm)
       // The stream may have pushed a newer state of this host before this reply was handled.
       const pushed = earlyPush?.visit === visit ? earlyPush.state : null
@@ -67,12 +70,19 @@ async function connectState(includeTree, inFollow) {
       }
       if (!directActive) {
         // A missing picture is not a failed state read: the host answered.
-        await Promise.resolve(fetchFrame(next)).catch(() => {})
+        try {
+          await fetchFrame(next)
+        } catch (_) {
+          // Thrown or rejected alike.
+        }
       }
     } else {
       state = null
       directActive = false
       applyLauncher(next)
+      // A lost launch reply is said unless this state explains where things stand (a launch, its own error).
+      if (lostLaunch && !launcher.starting && !launcher.error) launcher.error = lostLaunch
+      lostLaunch = null
       // Whatever read finds a launch in progress starts following it (one loop per visit); the loop's own reads
       // do not re-arm it.
       if (launcher.starting && !inFollow) void followLaunch(includeTree, targetVisit)
@@ -199,6 +209,7 @@ codenomad.contextChanged.Connect((next) => {
   ctx = next || ctx
   if (ctx.sessionId !== prevSession) {
     visit += 1
+    lostLaunch = null
     state = null
     launcher = {
       installed: launcher.installed,
@@ -286,7 +297,8 @@ async function followLaunch(includeTree, targetVisit) {
 function unanswered() {
   state = null
   directActive = false
-  launcher = Object.assign({}, launcher, { starting: false, installing: false, error: UNANSWERED() })
+  launcher = Object.assign({}, launcher, { starting: false, installing: false, error: lostLaunch || UNANSWERED() })
+  lostLaunch = null
 }
 const UNANSWERED = () =>
   label(
@@ -325,6 +337,7 @@ async function launchEngine(opts) {
   if (launching || !codenomad.viewport) return
   launching = true
   launcher.error = null
+  lostLaunch = null
   const targetVisit = visit
   const seq = stateSeq
   try {
@@ -336,27 +349,21 @@ async function launchEngine(opts) {
       failed = String(err?.message || err || "")
     }
     if (visit !== targetVisit) return
-    // No reply (rejected, or resolved empty): the launch may still have been accepted, the state says.
-    if (!res || typeof res !== "object") failed = failed || label("Failed to start USD RTX.", "Échec du démarrage.")
+    // No launch status in the reply (rejected, empty, or a bare refusal): the launch may still have been accepted,
+    // the state says.
+    if (!res || typeof res !== "object" || !("installed" in res)) {
+      // Handed to whichever read decides next (see connectState), shown unless the state explains where things stand.
+      lostLaunch = failed || label("Failed to start USD RTX.", "Échec du démarrage.")
+    }
     // The reply carries the launch's status (starting or installing, its ID) or a refusal: shown at once, unless a
     // state read since says newer. Then the state says where it stands, follows the launch, says when nothing answers.
     // A host confirmed meanwhile (even by a read asked before the click) stays shown.
-    else if (!state && seq === stateSeq && "installed" in res) {
+    else if (!state && seq === stateSeq) {
       state = null
       directActive = false
       applyLauncher(res)
     }
     await refresh(inspectorOpen)
-    // A lost reply's failure is said unless the state explains where things stand (a launch, a host, its own error).
-    if (
-      failed &&
-      visit === targetVisit &&
-      !state &&
-      !launcher.starting &&
-      (!launcher.error || launcher.error === UNANSWERED())
-    ) {
-      launcher.error = failed
-    }
   } finally {
     if (visit === targetVisit) launching = false
   }
