@@ -282,6 +282,10 @@ export function createUsdLauncher(deps: {
       managed.set(offerKey, entry)
 
       const killChild = () => {
+        // A killed engine never withdraws an offer it already published: keep it unattachable until its
+        // lease (as long as this reserve) runs out.
+        const published = offerForKey(offerKey)
+        if (published) stoppingOffers.set(published, Date.now() + STOPPING_RESERVE_MS)
         try {
           child.kill()
         } catch {

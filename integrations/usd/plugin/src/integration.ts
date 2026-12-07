@@ -405,7 +405,10 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
             error: launched.error,
           }
         }
-        return callBoundViewport("context", { sessionID, expected_offer_id: launched.offerID }, budget)
+        // Only viewportState hands out the stream endpoint.
+        return withoutStream(
+          await callBoundViewport("context", { sessionID, expected_offer_id: launched.offerID }, budget),
+        )
       }
       if (rec.kind === "attach_offer") {
         const offerID = typeof rec.offer_id === "string" ? rec.offer_id : ""
@@ -415,7 +418,9 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         const attached = registry.attach(offerID, sessionID, true)
         if (attached.outcome === "attached") {
           await attachments.remember(sessionID)
-          return callBoundViewport("context", { sessionID, expected_offer_id: offerID }, context?.signal)
+          return withoutStream(
+            await callBoundViewport("context", { sessionID, expected_offer_id: offerID }, context?.signal),
+          )
         }
         if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
         return {

@@ -204,7 +204,10 @@ async function launchEngine(opts) {
   try {
     const res = await codenomad.viewport.input(Object.assign({ integration: INTEGRATION, kind: "launch" }, opts || {}))
     if (ctx?.sessionId !== targetSession) return
-    if (res && res.status === "unavailable") {
+    // Neither starting nor failed (the engine is up but its first read did not answer): ask for the state.
+    if (res && res.status === "unavailable" && !res.starting && typeof res.error !== "string") {
+      await refresh(inspectorOpen)
+    } else if (res && res.status === "unavailable") {
       const starting = !!res.starting && !res.error
       launcher = {
         installed: res.installed !== false,
