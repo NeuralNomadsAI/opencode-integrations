@@ -131,7 +131,7 @@ async function sendInput(payload, wantRemoteState) {
     }
     if (res && res.status !== "unavailable") {
       if (wantRemoteState) {
-        await connectState(inspectorOpen)
+        await refresh(inspectorOpen)
       } else {
         // A camera move answers with the host's new state (camera mode included): keep it while the panel still
         // shows that same host and has read no newer state since.
@@ -147,7 +147,7 @@ async function sendInput(payload, wantRemoteState) {
         await fetchFrame(state)
       }
     } else {
-      await connectState(inspectorOpen)
+      await refresh(inspectorOpen)
     }
   } catch (_) {
     // Ignore transient errors while host reloads.
@@ -229,16 +229,16 @@ if (codenomad.viewport?.changed) {
         return
       }
       if (!ev.state.instance_id || ev.state.instance_id !== state.instance_id) {
-        void connectState(inspectorOpen)
+        void refresh(inspectorOpen)
         return
       }
       const prevRev = state.revision
       state = Object.assign({ offer_id: state.offer_id }, ev.state)
       directActive = true
-      if (inspectorOpen && prevRev !== state.revision) void connectState(inspectorOpen)
+      if (inspectorOpen && prevRev !== state.revision) void refresh(inspectorOpen)
       return
     }
-    void connectState(inspectorOpen)
+    void refresh(inspectorOpen)
   })
 }
 
@@ -341,7 +341,7 @@ async function attachOffer(offerId) {
   try {
     await codenomad.viewport.input({ integration: INTEGRATION, kind: "attach_offer", offer_id: offerId })
     if (visit !== targetVisit) return
-    await connectState(inspectorOpen)
+    await refresh(inspectorOpen)
   } catch (_) {
     // Ignore transient attach error.
   }
@@ -366,7 +366,7 @@ async function stopEngine() {
   inspectorOpen = false
   selectedPrim = null
   tree = []
-  await connectState(false)
+  await refresh(false)
 }
 
 function renderToolbar(s, wide) {
@@ -424,12 +424,12 @@ function renderToolbar(s, wide) {
       disabled: !s,
       onPress: () => {
         inspectorOpen = !inspectorOpen
-        if (inspectorOpen) void connectState(true)
+        if (inspectorOpen) void refresh(true)
       },
     }),
     ui.button("↻", {
       label: label("Reconnect viewport", "Reconnecter la vue"),
-      onPress: () => void connectState(inspectorOpen),
+      onPress: () => void refresh(inspectorOpen),
     }),
     ui.button(label("Stop", "Arrêter"), {
       disabled: !s,

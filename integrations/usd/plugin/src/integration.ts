@@ -367,7 +367,8 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       if (launcher.isStarting(sessionID) && (await verifyOwnership(sessionID, budget))) {
         await launcher.waitForLaunch(sessionID, LAUNCH_WAIT_MS, budget)
       }
-      if (!launcher.isStarting(sessionID)) {
+      // A host already attached (even one attached during a launch) is read: no auto-attach can happen then.
+      if (!launcher.isStarting(sessionID) || registry.binding(sessionID)) {
         const live = (await readViewportState(input, budget)) as { status?: unknown } | null
         if (live && live.status !== "unavailable") return live
       }
@@ -375,8 +376,8 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       // `starting`, so the panel asks again instead of stopping on the launcher.
       const status = launcher.statusFor(sessionID, locationDir())
       if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
-      // A host is attached but its read did not answer: not the idle launcher, a failed read the panel retries.
-      if (registry.binding(sessionID)) return { status: "unavailable" }
+      // A host is attached but its read did not answer, with no launch to report: a failed read the panel retries.
+      if (registry.binding(sessionID) && !status.starting) return { status: "unavailable" }
       return { status: "unavailable", ...status }
     },
     viewportFrame: (input, context) => callBoundViewport("viewport_frame", input, context?.signal),
@@ -542,6 +543,9 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       if (action === "start") {
         const target = typeof args.path === "string" && args.path ? args.path : "Start USD RTX engine"
         await assert(context, PERMISSIONS.apply, [target])
+        // Installing the engine (a binary and its NVIDIA runtime) asks for its own permission.
+        if (inspectHost(env).kind !== "found")
+          await assert(context, PERMISSIONS.install, ["Install the USD RTX engine"])
         if (!(await verifyOwnership(context.sessionID, context.signal))) {
           throw new Error("This conversation's ownership is unverifiable: try again.")
         }
