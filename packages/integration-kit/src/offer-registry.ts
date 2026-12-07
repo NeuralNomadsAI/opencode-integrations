@@ -62,7 +62,6 @@ export type OfferRegistry = {
   attach(offerID: string, sessionID: string, takeover?: boolean): { outcome: AttachOutcome; replaced?: boolean }
   detach(sessionID: string): { outcome: "detached" | "none" }
   binding(sessionID: string): HostBinding | null
-  offerIDForKey(offerKey: string): string | null
   liveHellos(): LiveHello[]
   counts(): { offers: number; attachedSessions: number }
   sweep(): void
@@ -355,13 +354,6 @@ export function createOfferRegistry(options: OfferRegistryOptions): OfferRegistr
         : null
     },
 
-    offerIDForKey(offerKey) {
-      sweep()
-      if (!active() || typeof offerKey !== "string" || !offerKey) return null
-      const record = offers.get(offerKey)
-      return record && record.compatibility === "ok" ? record.offerID : null
-    },
-
     liveHellos() {
       sweep()
       if (!active()) return []
@@ -391,7 +383,7 @@ export function createOfferRegistry(options: OfferRegistryOptions): OfferRegistr
 
 // Bumped when the registry's shape changes; a newer generation replaces an
 // older one, whose offers come back with the next renewal (OFFER_RENEW_MS).
-const REGISTRY_GENERATION = 3
+const REGISTRY_GENERATION = 2
 
 type RegistrySlot = { generation: number; registry: OfferRegistry }
 

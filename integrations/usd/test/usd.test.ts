@@ -256,7 +256,7 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
   let shutdownCalled = false
   let host1Inputs = 0
   let host2Inputs = 0
-  const makeHost = (doc: string, onInput?: () => void) =>
+  const makeHost = (doc: string, instanceID: string, onInput?: () => void) =>
     startFakeHost({
       hostVersion: readPackage().version,
       appVersion: readPackage().version,
@@ -267,7 +267,7 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
         background: false,
       },
       methods: {
-        context: () => ({ document: doc, revision: 1, camera_mode: "agent" }),
+        context: () => ({ instance_id: instanceID, document: doc, revision: 1, camera_mode: "agent" }),
         viewport_input: () => {
           onInput?.()
           return { camera_mode: "user", revision: 1 }
@@ -278,10 +278,10 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
         },
       },
     })
-  const host = await makeHost("hero.usda", () => {
+  const host = await makeHost("hero.usda", "usd_host_1", () => {
     host1Inputs += 1
   })
-  const host2 = await makeHost("alt.usda", () => {
+  const host2 = await makeHost("alt.usda", "usd_host_2", () => {
     host2Inputs += 1
   })
   const plugin = await loadPlugin()
@@ -307,15 +307,17 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
     const autoAttached = (await plugin.rpc("viewportState", { sessionID: "ses_test" })) as {
       document: string
       offer_id: string
+      instance_id: string
     }
     assert.equal(autoAttached.document, "hero.usda")
     assert.ok(autoAttached.offer_id)
-    assert.equal(plugin.registry.offerIDForKey("usd-1"), autoAttached.offer_id)
+    assert.equal(autoAttached.instance_id, "usd_host_1")
 
     const stopped = (await plugin.rpc("viewportInput", {
       sessionID: "ses_test",
       kind: "stop",
       expected_offer_id: autoAttached.offer_id,
+      expected_instance_id: autoAttached.instance_id,
     })) as { status: string }
     assert.equal(stopped.status, "unavailable")
     assert.equal(shutdownCalled, true)
@@ -362,7 +364,7 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
     assert.equal(attached.document, "alt.usda")
     assert.equal(attached.offer_id, altOffer.offerID)
 
-    // Commands carrying a stale expected_offer_id from another host are rejected before reaching the new host.
+    // Commands carrying a stale expected_offer_id or expected_instance_id are rejected before reaching the new host.
     const staleCmd = (await plugin.rpc("viewportInput", {
       sessionID: "ses_other",
       kind: "undo",
@@ -371,15 +373,24 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
     assert.equal(staleCmd.status, "unavailable")
     assert.equal(host2Inputs, 0)
 
+    const staleInstanceCmd = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_other",
+      kind: "undo",
+      expected_instance_id: "usd_host_1",
+    })) as { status: string }
+    assert.equal(staleInstanceCmd.status, "unavailable")
+    assert.equal(host2Inputs, 0)
+
     // Unowned sessions never receive project scenes or host offers in viewportState fallback.
     const foreign = (await plugin.rpc("viewportState", { sessionID: "ses_foreign" })) as Record<string, unknown>
     assert.deepEqual(foreign, { status: "unavailable" })
 
-    // Bound session receives viewport_input when expected_offer_id matches.
+    // Bound session receives viewport_input when expected_offer_id and expected_instance_id match.
     const boundCmd = (await plugin.rpc("viewportInput", {
       sessionID: "ses_other",
       kind: "undo",
       expected_offer_id: attached.offer_id,
+      expected_instance_id: "usd_host_2",
     })) as { camera_mode: string }
     assert.equal(boundCmd.camera_mode, "user")
     assert.equal(host2Inputs, 1)

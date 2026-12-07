@@ -15,6 +15,7 @@ let settingsOpen = false
 let inspectorOpen = false
 let selectedPrim = null
 let refreshing = false
+let stateSeq = 0
 let dragging = false
 let dragMode = "orbit"
 
@@ -31,13 +32,16 @@ function label(en, fr) {
 }
 
 async function connectState(includeTree) {
-  if (refreshing || !codenomad.viewport) return
+  if (!codenomad.viewport) return
+  const seq = ++stateSeq
+  const targetSession = ctx?.sessionId
   refreshing = true
   try {
     const next = await codenomad.viewport.state({
       integration: INTEGRATION,
       include_tree: !!includeTree,
     })
+    if (seq !== stateSeq || ctx?.sessionId !== targetSession) return
     if (next && next.status !== "unavailable") {
       state = next
       launcher.error = null
@@ -64,7 +68,7 @@ async function connectState(includeTree) {
   } catch (_) {
     // Keep last known state on transient hiccup.
   } finally {
-    refreshing = false
+    if (seq === stateSeq) refreshing = false
   }
 }
 
@@ -140,6 +144,10 @@ codenomad.contextChanged.Connect((next) => {
   const prevSession = ctx?.sessionId
   ctx = next || ctx
   if (ctx.sessionId !== prevSession) {
+    state = null
+    directActive = false
+    tree = []
+    selectedPrim = null
     void connectState(inspectorOpen)
   }
 })
@@ -207,14 +215,32 @@ async function attachOffer(offerId) {
 
 async function stopEngine() {
   if (!codenomad.viewport) return
+  const targetSession = ctx?.sessionId
+  const targetOfferId = state?.offer_id
+  const targetInstanceId = state?.instance_id
   try {
+    // Verify live plugin binding first so a stale direct-stream socket never shuts down a detached or replaced host.
+    const live = await codenomad.viewport.state({ integration: INTEGRATION })
+    if (ctx?.sessionId !== targetSession) return
+    if (!live || live.status === "unavailable") {
+      await connectState(false)
+      return
+    }
+    if (
+      (targetOfferId && live.offer_id && live.offer_id !== targetOfferId) ||
+      (targetInstanceId && live.instance_id && live.instance_id !== targetInstanceId)
+    ) {
+      await connectState(inspectorOpen)
+      return
+    }
     const req = { integration: INTEGRATION, kind: "stop" }
-    if (state?.offer_id) req.expected_offer_id = state.offer_id
-    if (state?.instance_id) req.expected_instance_id = state.instance_id
+    if (live.offer_id || targetOfferId) req.expected_offer_id = live.offer_id || targetOfferId
+    if (live.instance_id || targetInstanceId) req.expected_instance_id = live.instance_id || targetInstanceId
     await codenomad.viewport.input(req)
   } catch (_) {
     // Ignore transient disconnect while process exits.
   }
+  if (ctx?.sessionId !== targetSession) return
   state = null
   directActive = false
   settingsOpen = false

@@ -48,6 +48,8 @@ export type HostSessionOptions = {
   requestTimeoutMs: number
   // A host refusal as the agent reads it (the integration's hints).
   hostError: (error: unknown) => Error
+  // Offers currently reserved by an in-flight private launch must not be auto-attached by other conversations.
+  isReserved?: (offerID: string) => boolean
 }
 
 export function createHostSession(options: HostSessionOptions) {
@@ -186,7 +188,7 @@ export function createHostSession(options: HostSessionOptions) {
     let bound = registry.binding(context.sessionID)
     // Its stored attachment first: the application it used before an OpenCode restart.
     if (!bound && attachments.has(context.sessionID)) {
-      await raceAbort(attachments.restore(context.sessionID), context.signal)
+      await raceAbort(attachments.restore(context.sessionID, context.signal), context.signal)
       if (context.signal.aborted) throw unverifiable()
       bound = registry.binding(context.sessionID)
     }
@@ -200,6 +202,7 @@ export function createHostSession(options: HostSessionOptions) {
         only &&
         only.protocol === "ok" &&
         !heldElsewhere(only.offerID, context.sessionID) &&
+        !options.isReserved?.(only.offerID) &&
         registry.current(authority)
       ) {
         if (registry.attach(only.offerID, context.sessionID).outcome === "attached") {

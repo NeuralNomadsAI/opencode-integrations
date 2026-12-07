@@ -93,19 +93,21 @@ function sharedLaunchingKeys(): Set<string> {
 export function createUsdLauncher(deps: {
   env: NodeJS.ProcessEnv
   registry: OfferRegistry
+  offerForKey: (offerKey: string) => string | null
   rememberAttachment: (sessionID: string) => Promise<void>
   forgetAttachment: (sessionID: string) => Promise<void>
 }) {
-  const { env, registry, rememberAttachment, forgetAttachment } = deps
+  const { env, registry, offerForKey, rememberAttachment, forgetAttachment } = deps
   const managed = new Map<string, ManagedProcess>()
   const starting = new Set<string>()
   const lastError = new Map<string, string>()
   const launchingKeys = sharedLaunchingKeys()
+  let disposed = false
+  const disposeController = new AbortController()
 
   const isReservedOffer = (offerID: string): boolean => {
-    if (typeof registry.offerIDForKey !== "function") return false
     for (const key of launchingKeys) {
-      if (registry.offerIDForKey(key) === offerID) return true
+      if (offerForKey(key) === offerID) return true
     }
     return false
   }
@@ -134,7 +136,8 @@ export function createUsdLauncher(deps: {
     verifyOwnership?: () => Promise<boolean>
   }): Promise<LaunchResult> => {
     const { sessionID, projectDir, signal, verifyOwnership } = input
-    if (signal?.aborted) {
+    const effectiveSignal = signal ? AbortSignal.any([signal, disposeController.signal]) : disposeController.signal
+    if (disposed || effectiveSignal.aborted) {
       return { ok: false, error: "Launch cancelled." }
     }
     if (starting.has(sessionID)) {
@@ -190,7 +193,13 @@ export function createUsdLauncher(deps: {
     const args = ["--scene", scenePath, ...(createIfMissing ? ["--create-if-missing"] : [])]
 
     try {
-      if (signal?.aborted || (verifyOwnership && !(await verifyOwnership()))) {
+      if (
+        disposed ||
+        effectiveSignal.aborted ||
+        (verifyOwnership && !(await verifyOwnership())) ||
+        disposed ||
+        effectiveSignal.aborted
+      ) {
         throw new Error("Launch cancelled or conversation ownership changed.")
       }
 
@@ -231,16 +240,17 @@ export function createUsdLauncher(deps: {
           if (settled) return
           settled = true
           clearTimeout(timer)
+          clearInterval(poll)
           unsubscribe()
           child.off("exit", onExit)
           child.off("error", onError)
-          signal?.removeEventListener("abort", onAbort)
+          effectiveSignal.removeEventListener("abort", onAbort)
           if (err) rejectOffer(err)
           else resolveOffer(id as string)
         }
 
         const check = () => {
-          const matched = typeof registry.offerIDForKey === "function" ? registry.offerIDForKey(offerKey) : null
+          const matched = offerForKey(offerKey)
           if (matched) finish(null, matched)
         }
         const onAbort = () => {
@@ -257,17 +267,21 @@ export function createUsdLauncher(deps: {
           finish(err)
         }
 
-        const unsubscribe = registry.onChange(() => check())
+        const unsubscribe = registry.onChange(() => {
+          check()
+          queueMicrotask(check)
+        })
+        const poll = setInterval(check, 50)
         const timer = setTimeout(() => {
           killChild()
           finish(new Error("Timed out waiting for usd-previs to initialize RTX."))
         }, STARTUP_TIMEOUT_MS)
 
-        if (signal?.aborted) {
+        if (disposed || effectiveSignal.aborted) {
           onAbort()
           return
         }
-        signal?.addEventListener("abort", onAbort, { once: true })
+        effectiveSignal.addEventListener("abort", onAbort, { once: true })
         child.on("exit", onExit)
         child.on("error", onError)
         check()
@@ -278,7 +292,13 @@ export function createUsdLauncher(deps: {
         if (managed.get(sessionID)?.child === child) managed.delete(sessionID)
       })
 
-      if (signal?.aborted || (verifyOwnership && !(await verifyOwnership()))) {
+      if (
+        disposed ||
+        effectiveSignal.aborted ||
+        (verifyOwnership && !(await verifyOwnership())) ||
+        disposed ||
+        effectiveSignal.aborted
+      ) {
         killChild()
         throw new Error("Launch cancelled or conversation ownership changed.")
       }
@@ -300,7 +320,11 @@ export function createUsdLauncher(deps: {
     }
   }
 
-  const stop = async (sessionID: string, expectedOfferID?: string): Promise<{ ok: boolean }> => {
+  const stop = async (
+    sessionID: string,
+    expectedOfferID?: string,
+    verifyOwnership?: () => Promise<boolean>,
+  ): Promise<{ ok: boolean }> => {
     const bound = registry.binding(sessionID)
     if (expectedOfferID && bound && bound.offerID !== expectedOfferID) {
       return { ok: false }
@@ -313,6 +337,9 @@ export function createUsdLauncher(deps: {
         { script_handle: bound.scriptHandle },
         { timeoutMs: SHUTDOWN_RPC_TIMEOUT_MS },
       ).catch(() => {})
+      if (verifyOwnership && !(await verifyOwnership())) {
+        return { ok: false }
+      }
       const stillBound = registry.binding(sessionID)
       if (!stillBound || (stillBound.offerID === bound.offerID && stillBound.scriptHandle === bound.scriptHandle)) {
         await forgetAttachment(sessionID).catch(() => {})
@@ -342,6 +369,8 @@ export function createUsdLauncher(deps: {
   }
 
   const dispose = async () => {
+    disposed = true
+    disposeController.abort()
     for (const [sessionID, entry] of [...managed.entries()]) {
       managed.delete(sessionID)
       const bound = registry.binding(sessionID)

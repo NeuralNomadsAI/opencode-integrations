@@ -149,15 +149,17 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     registry,
     storage: (ctx as unknown as { storage?: AttachmentStorage }).storage,
     now: deps.now,
-    owns: (sessionID) => bindings.snapshot(sessionID),
+    owns: (sessionID, signal) => bindings.snapshot(sessionID, signal),
   })
   const locationDir = () => ctx.location?.directory
   const launcher = createUsdLauncher({
     env,
     registry,
+    offerForKey: (offerKey) => attachments.offerForKey(offerKey),
     rememberAttachment: (sessionID) => attachments.remember(sessionID),
     forgetAttachment: (sessionID) => attachments.forget(sessionID),
   })
+  const offerInstanceIds = new Map<string, string>()
 
   const instructions = (ctx as unknown as { session?: { instructions?: { entry?: { put?: EntryPut } } } }).session
   const put = instructions?.instructions?.entry?.put
@@ -181,6 +183,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     wsl: deps.wsl ?? (() => isWslDaemon()),
     requestTimeoutMs: options.requestTimeoutMs,
     hostError,
+    isReserved: (offerID) => launcher.isReservedOffer(offerID),
   })
   const { callHost, maintain, ticket } = hostSession
 
@@ -192,6 +195,24 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
   const verifyOwnership = async (sessionID: string, signal?: AbortSignal) => {
     const authority = await bindings.snapshot(sessionID, signal)
     return Boolean(authority && !signal?.aborted && registry.current(authority))
+  }
+
+  const recordInstanceId = (offerID: string, value: unknown) => {
+    if (value && typeof value === "object") {
+      const instanceID = (value as { instance_id?: unknown }).instance_id
+      if (typeof instanceID === "string" && instanceID) {
+        offerInstanceIds.set(offerID, instanceID)
+      }
+    }
+  }
+
+  const matchesExpectedHost = (offerID: string, expectedOfferID: unknown, expectedInstanceID: unknown) => {
+    if (typeof expectedOfferID === "string" && expectedOfferID && offerID !== expectedOfferID) return false
+    if (typeof expectedInstanceID === "string" && expectedInstanceID) {
+      const known = offerInstanceIds.get(offerID)
+      if (!known || known !== expectedInstanceID) return false
+    }
+    return true
   }
 
   // Read-only state discovery: goes through hostSession.ticket + callHost so opening the panel restores a saved
@@ -208,11 +229,6 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       ...params
     } = payload
     if (typeof sessionID !== "string" || !sessionID) return { status: "unavailable" }
-    if (!registry.binding(sessionID)) {
-      const offers = registry.hosts().offers
-      const only = offers.length === 1 ? offers[0] : undefined
-      if (only && launcher.isReservedOffer(only.offerID)) return { status: "unavailable" }
-    }
     const context = {
       sessionID,
       agent: "panel",
@@ -227,6 +243,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       if (!current || current.offerID !== held.bound.offerID || current.scriptHandle !== held.bound.scriptHandle) {
         return { status: "unavailable" }
       }
+      recordInstanceId(held.bound.offerID, out)
       return out && typeof out === "object"
         ? { ...(out as Record<string, unknown>), offer_id: held.bound.offerID }
         : out
@@ -236,7 +253,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
   }
 
   // Frames and commands act only on an already-bound verified host: never silently auto-attach another host
-  // if the previously viewed one disappeared, and honor expected_offer_id when the panel names the host it displays.
+  // if the previously viewed one disappeared, and honor expected_offer_id / expected_instance_id.
   const callBoundViewport = async (
     method: "context" | "viewport_frame" | "viewport_input" | "viewport_settings" | "focus" | "open_scene",
     input: unknown,
@@ -248,7 +265,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       integration: _int,
       script_handle: _sh,
       expected_offer_id: expectedOfferID,
-      expected_instance_id: _ei,
+      expected_instance_id: expectedInstanceID,
       ...params
     } = payload
     if (typeof sessionID !== "string" || !sessionID) return { status: "unavailable" }
@@ -256,7 +273,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     try {
       const { authority, bound } = await bindings.binding(sessionID, callSignal)
       if (callSignal.aborted || !registry.current(authority)) return { status: "unavailable" }
-      if (typeof expectedOfferID === "string" && expectedOfferID && bound.offerID !== expectedOfferID) {
+      if (!matchesExpectedHost(bound.offerID, expectedOfferID, expectedInstanceID)) {
         return { status: "unavailable" }
       }
       const out = await requestHost(
@@ -270,6 +287,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         if (!current || current.offerID !== bound.offerID || current.scriptHandle !== bound.scriptHandle) {
           return { status: "unavailable" }
         }
+        recordInstanceId(bound.offerID, out)
         return out && typeof out === "object" ? { ...(out as Record<string, unknown>), offer_id: bound.offerID } : out
       }
       return out
@@ -322,6 +340,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
           verifyOwnership: () => verifyOwnership(sessionID, context?.signal),
         })
         if (!launched.ok) {
+          if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
           return {
             status: "unavailable",
             ...launcher.statusFor(sessionID, projectDir),
@@ -340,6 +359,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
           await attachments.remember(sessionID)
           return callBoundViewport("context", { sessionID, expected_offer_id: offerID }, context?.signal)
         }
+        if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
         return {
           status: "unavailable",
           ...launcher.statusFor(sessionID, locationDir()),
@@ -348,7 +368,13 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       if (rec.kind === "stop") {
         if (!sessionID || !(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
         const expectedOfferID = typeof rec.expected_offer_id === "string" ? rec.expected_offer_id : undefined
-        await launcher.stop(sessionID, expectedOfferID)
+        const expectedInstanceID = typeof rec.expected_instance_id === "string" ? rec.expected_instance_id : undefined
+        const bound = registry.binding(sessionID)
+        if (bound && !matchesExpectedHost(bound.offerID, expectedOfferID, expectedInstanceID)) {
+          return { status: "unavailable" }
+        }
+        await launcher.stop(sessionID, expectedOfferID, () => verifyOwnership(sessionID, context?.signal))
+        if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
         return {
           status: "unavailable",
           ...launcher.statusFor(sessionID, locationDir()),
@@ -472,7 +498,9 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         if (!(await verifyOwnership(context.sessionID, context.signal))) {
           throw new Error("This conversation's ownership is unverifiable: try again.")
         }
-        return json(await launcher.stop(context.sessionID))
+        return json(
+          await launcher.stop(context.sessionID, undefined, () => verifyOwnership(context.sessionID, context.signal)),
+        )
       }
       if (action === "open_scene") {
         const target = typeof args.path === "string" && args.path ? args.path : "Open USD scene"
