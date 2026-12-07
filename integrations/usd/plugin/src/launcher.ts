@@ -17,6 +17,7 @@ const USD_EXTENSIONS = new Set([".usd", ".usda", ".usdc", ".usdz"])
 const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", "build", ".codenomad", "cache", "__pycache__"])
 const MAX_SCENE_SCAN_DEPTH = 4
 const MAX_SCENES = 24
+const MAX_SCANNED_DIRS = 400
 const ALREADY_STARTING = "USD RTX is already starting another scene."
 
 // Text (`#usda`), crate (`PXR-USDC`) or package (zip): the formats a .usd* file may hold. Throws if unreadable.
@@ -58,8 +59,10 @@ type ManagedProcess = {
 export function listProjectScenes(projectDir: string | undefined): SceneOption[] {
   if (!projectDir || !existsSync(projectDir)) return []
   const found: SceneOption[] = []
+  // A bounded scan (a panel answer waits on it): a large or slow tree lists what its first directories hold.
+  let budget = MAX_SCANNED_DIRS
   const walk = (dir: string, depth: number) => {
-    if (depth > MAX_SCENE_SCAN_DEPTH || found.length >= MAX_SCENES) return
+    if (depth > MAX_SCENE_SCAN_DEPTH || found.length >= MAX_SCENES || budget-- <= 0) return
     let entries: Dirent[]
     try {
       entries = readdirSync(dir, { withFileTypes: true })

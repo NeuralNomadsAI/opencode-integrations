@@ -274,7 +274,8 @@ async function followLaunch(includeTree, targetVisit) {
   try {
     let wasStarting = launcher.starting
     let failures = 0
-    while (!state && visit === targetVisit && (launcher.starting || wasStarting) && failures < 3) {
+    // A failed read is retried (up to three in a row) even after the launch was last seen ending.
+    while (!state && visit === targetVisit && (launcher.starting || wasStarting || failures > 0) && failures < 3) {
       wasStarting = launcher.starting
       const seq = stateSeq + 1 // connectState takes it synchronously
       const read = await connectState(includeTree, true)
