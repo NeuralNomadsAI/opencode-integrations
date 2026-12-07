@@ -170,9 +170,14 @@ export async function setupFyrox(ctx: Plugin.Context, deps: FyroxDeps = {}) {
       integration: _integration,
       ...params
     } = (isRecord(input) ? input : {}) as Record<string, unknown>
-    const bound = typeof sessionID === "string" ? registry.binding(sessionID) : undefined
-    if (!bound) return { status: "unavailable" }
-    return requestHost(bound.endpoint, method, { ...params, script_handle: bound.scriptHandle }, { timeoutMs: 10_000 })
+    if (typeof sessionID !== "string") return { status: "unavailable" }
+    // Through the tools' path, so opening the panel attaches the only free editor like a first tool call.
+    const context = { sessionID, agent: "panel", messageID: "panel", id: "panel", signal: AbortSignal.timeout(15_000) }
+    try {
+      return await callHost(context as unknown as ToolContext, method, params, 10_000)
+    } catch {
+      return { status: "unavailable" }
+    }
   }
 
   const assert = async (context: ToolContext, action: string, resources: string[]) => {
