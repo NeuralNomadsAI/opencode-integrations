@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { type Dirent, existsSync, readdirSync } from "node:fs"
+import { type Dirent, existsSync, readdirSync, statSync } from "node:fs"
 import { extname, isAbsolute, join, relative, resolve } from "node:path"
 
 import {
@@ -231,6 +231,8 @@ export function createUsdLauncher(deps: {
     }
     // A new try starts clean: the previous one's error is not this one's.
     lastError.delete(sessionID)
+    // The binding as the user left it when asking, before any install: a host attached meanwhile wins.
+    const before = registry.binding(sessionID)
 
     // A wrong scene is said before any download.
     const explicit = input.scenePath?.trim()
@@ -243,9 +245,11 @@ export function createUsdLauncher(deps: {
       ? null
       : !USD_EXTENSIONS.has(extname(explicitPath).toLowerCase())
         ? "Scene path must end with .usd, .usda, .usdc or .usdz."
-        : !existsSync(explicitPath) && !input.createNew
-          ? "Selected USD scene file does not exist."
-          : null
+        : existsSync(explicitPath) && !statSync(explicitPath).isFile()
+          ? "Selected USD scene is not a file."
+          : !existsSync(explicitPath) && !input.createNew
+            ? "Selected USD scene file does not exist."
+            : null
     if (sceneProblem) {
       lastError.set(sessionID, sceneProblem)
       return { ok: false, error: sceneProblem }
@@ -261,7 +265,8 @@ export function createUsdLauncher(deps: {
         const onAbort = () => done(null)
         if (effectiveSignal.aborted) return onAbort()
         effectiveSignal.addEventListener("abort", onAbort, { once: true })
-        ;(running ?? install())
+        // Always through the integration's own handler (WSL refusal), which joins an install in flight.
+        install()
           .catch((error: unknown) => ({
             outcome: "failed",
             detail: error instanceof Error ? error.message : String(error),
@@ -313,7 +318,6 @@ export function createUsdLauncher(deps: {
     }
 
     lastError.delete(sessionID)
-    const before = registry.binding(sessionID)
 
     const offerKey = `usd-managed-${randomBytes(8).toString("hex")}`
     launchingKeys.add(offerKey)

@@ -42,7 +42,8 @@ async function connectState(includeTree) {
       integration: INTEGRATION,
       include_tree: !!includeTree,
     })
-    if (seq !== stateSeq || visit !== targetVisit) return true
+    // Superseded by a newer read (or another visit): that one decides, this one neither succeeded nor failed.
+    if (seq !== stateSeq || visit !== targetVisit) return null
     // No answer at all (a transport error) is a failed read. A bare "unavailable" without launcher status (a
     // refused or failed call) still means no host here, but says nothing about a launch in progress.
     if (!next || typeof next !== "object") return false
@@ -250,7 +251,7 @@ async function followLaunch(includeTree, targetVisit) {
     let failures = 0
     while (!state && visit === targetVisit && (launcher.starting || wasStarting) && failures < 3) {
       wasStarting = launcher.starting
-      failures = (await connectState(includeTree)) ? 0 : failures + 1
+      failures = (await connectState(includeTree)) === false ? failures + 1 : 0
     }
     if (failures >= 3 && visit === targetVisit && !state) unanswered()
   } finally {
@@ -285,9 +286,11 @@ async function refresh(includeTree) {
   const targetVisit = visit
   // A few tries: coming back to a conversation mid-launch, one failed read must not hide the launch.
   let answered = false
-  for (let i = 0; i < 3 && visit === targetVisit && !answered; i++) {
+  for (let i = 0; i < 3 && visit === targetVisit && answered === false; i++) {
     answered = await connectState(includeTree)
   }
+  // Superseded (null): the newer read and its caller decide what is shown.
+  if (answered === null) return
   if (!answered && visit === targetVisit && !state) return unanswered()
   await followLaunch(includeTree, targetVisit)
 }
