@@ -17,6 +17,7 @@ const USD_EXTENSIONS = new Set([".usd", ".usda", ".usdc", ".usdz"])
 const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", "build", ".codenomad", "cache", "__pycache__"])
 const MAX_SCENE_SCAN_DEPTH = 4
 const MAX_SCENES = 24
+const ALREADY_STARTING = "USD RTX is already starting another scene."
 const STARTUP_TIMEOUT_MS = 35_000
 const SHUTDOWN_RPC_TIMEOUT_MS = 3_000
 
@@ -188,8 +189,8 @@ export function createUsdLauncher(deps: {
       // The same request joins it; another scene must wait for it rather than be reported as opened.
       if (launchRequests.get(input.sessionID) === request) return running
       // Kept as the conversation's error, so the panel still shows it while the first launch goes on.
-      const error = "USD RTX is already starting another scene."
-      lastError.set(input.sessionID, error)
+      lastError.set(input.sessionID, ALREADY_STARTING)
+      const error = ALREADY_STARTING
       return Promise.resolve({ ok: false, error })
     }
     launchRequests.set(input.sessionID, request)
@@ -199,6 +200,8 @@ export function createUsdLauncher(deps: {
     launchIDs.set(input.sessionID, randomBytes(6).toString("hex"))
     const signal = input.signal ? AbortSignal.any([input.signal, cancel.signal]) : cancel.signal
     const launch = launchOnce({ ...input, signal }).finally(() => {
+      // The refusal of another scene only holds while this launch runs.
+      if (lastError.get(input.sessionID) === ALREADY_STARTING) lastError.delete(input.sessionID)
       pending.delete(input.sessionID)
       cancels.delete(input.sessionID)
       launchRequests.delete(input.sessionID)
@@ -243,8 +246,8 @@ export function createUsdLauncher(deps: {
     // The binding as the user left it when asking, before any install: a host attached meanwhile wins.
     const before = registry.binding(sessionID)
 
-    // A wrong scene is said before any download.
-    const explicit = input.scenePath?.trim()
+    // A wrong scene is said before any download, including the project scene chosen when none is named.
+    const explicit = input.scenePath?.trim() || (input.createNew ? "" : listProjectScenes(projectDir)[0]?.path)
     const explicitPath = explicit
       ? isAbsolute(explicit)
         ? explicit
@@ -334,17 +337,10 @@ export function createUsdLauncher(deps: {
         }
         createIfMissing = true
       }
-    } else if (input.createNew) {
+    } else {
+      // Asked for a new scene, or the project has none.
       scenePath = chooseNewScenePath(projectDir, env)
       createIfMissing = true
-    } else {
-      const projectScenes = listProjectScenes(projectDir)
-      if (projectScenes[0]) {
-        scenePath = projectScenes[0].path
-      } else {
-        scenePath = chooseNewScenePath(projectDir, env)
-        createIfMissing = true
-      }
     }
 
     const offerKey = `usd-managed-${randomBytes(8).toString("hex")}`
