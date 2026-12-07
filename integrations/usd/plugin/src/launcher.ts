@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { type Dirent, existsSync, readdirSync } from "node:fs"
+import { closeSync, type Dirent, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs"
 import { extname, isAbsolute, join, relative, resolve } from "node:path"
 
 import {
@@ -8,6 +8,7 @@ import {
   defaultRuntimeDir,
   hasValidRuntime,
   inspectHost,
+  installInFlight,
   resolveUsdPrevisBinary,
 } from "./host-install.ts"
 import { type OfferRegistry, requestHost } from "./kit.ts"
@@ -16,6 +17,21 @@ const USD_EXTENSIONS = new Set([".usd", ".usda", ".usdc", ".usdz"])
 const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", "build", ".codenomad", "cache", "__pycache__"])
 const MAX_SCENE_SCAN_DEPTH = 4
 const MAX_SCENES = 24
+const MAX_SCANNED_DIRS = 400
+const ALREADY_STARTING = "USD RTX is already starting another scene."
+
+// Text (`#usda`), crate (`PXR-USDC`) or package (zip): the formats a .usd* file may hold. Throws if unreadable.
+function hasUsdHeader(path: string): boolean {
+  const fd = openSync(path, "r")
+  try {
+    const head = Buffer.alloc(8)
+    const read = readSync(fd, head, 0, 8, 0)
+    const text = head.subarray(0, read).toString("latin1")
+    return text.startsWith("#usda") || text.startsWith("PXR-USDC") || text.startsWith("PK\x03\x04")
+  } finally {
+    closeSync(fd)
+  }
+}
 const STARTUP_TIMEOUT_MS = 35_000
 const SHUTDOWN_RPC_TIMEOUT_MS = 3_000
 
@@ -23,7 +39,9 @@ export type SceneOption = { label: string; path: string }
 
 export type LauncherStatus = {
   installed: boolean
+  installing: boolean
   starting: boolean
+  launch_id: string | null
   error: string | null
   offers: Array<{ offerID: string; label: string }>
   scenes: SceneOption[]
@@ -41,8 +59,10 @@ type ManagedProcess = {
 export function listProjectScenes(projectDir: string | undefined): SceneOption[] {
   if (!projectDir || !existsSync(projectDir)) return []
   const found: SceneOption[] = []
+  // A bounded scan (a panel answer waits on it): a large or slow tree lists what its first directories hold.
+  let budget = MAX_SCANNED_DIRS
   const walk = (dir: string, depth: number) => {
-    if (depth > MAX_SCENE_SCAN_DEPTH || found.length >= MAX_SCENES) return
+    if (depth > MAX_SCENE_SCAN_DEPTH || found.length >= MAX_SCENES || budget-- <= 0) return
     let entries: Dirent[]
     try {
       entries = readdirSync(dir, { withFileTypes: true })
@@ -114,13 +134,17 @@ export function createUsdLauncher(deps: {
   offerForKey: (offerKey: string) => string | null
   rememberAttachment: (sessionID: string) => Promise<void>
   forgetAttachment: (sessionID: string) => Promise<void>
+  install: () => Promise<{ outcome: string; detail?: string }>
 }) {
-  const { env, registry, offerForKey, rememberAttachment, forgetAttachment } = deps
+  const { env, registry, offerForKey, rememberAttachment, forgetAttachment, install } = deps
   // Every spawned engine by its offer key, so a later launch never orphans an earlier one.
   const managed = new Map<string, ManagedProcess>()
   const pending = new Map<string, Promise<LaunchResult>>()
   const cancels = new Map<string, AbortController>()
   const launchRequests = new Map<string, string>()
+  const launchIDs = new Map<string, string>()
+  // Conversations whose launch is waiting on the engine's installation.
+  const waitingInstall = new Set<string>()
   const lastError = new Map<string, string>()
   const launchingKeys = sharedLaunchingKeys()
   const stoppingOffers = sharedStoppingOffers()
@@ -153,7 +177,9 @@ export function createUsdLauncher(deps: {
       .map((offer) => ({ offerID: offer.offerID, label: offer.label }))
     return {
       installed,
+      installing: waitingInstall.has(sessionID),
       starting: pending.has(sessionID),
+      launch_id: launchIDs.get(sessionID) ?? null,
       error: lastError.get(sessionID) ?? null,
       offers,
       scenes: listProjectScenes(projectDir),
@@ -167,27 +193,51 @@ export function createUsdLauncher(deps: {
     projectDir?: string
     signal?: AbortSignal
     verifyOwnership?: () => Promise<boolean>
+    // Whether this launch may install the engine when it is missing (a panel click may; see the agent tool).
+    installAllowed?: boolean
   }
 
+  // Counted so Stop can tell an error it found from one a newer launch reported (possibly with the same text).
+  const launchesStarted = new Map<string, number>()
   // A second launch for the same conversation joins the one in flight.
   const start = (input: LaunchInput): Promise<LaunchResult> => {
     const request = `${input.createNew === true}|${input.scenePath?.trim() ?? ""}`
     const running = pending.get(input.sessionID)
     if (running) {
       // The same request joins it; another scene must wait for it rather than be reported as opened.
-      return launchRequests.get(input.sessionID) === request
-        ? running
-        : Promise.resolve({ ok: false, error: "USD RTX is already starting another scene." })
+      // A joiner's own cancellation stops only its wait (the launch goes on for the one that started it).
+      if (launchRequests.get(input.sessionID) === request) {
+        const own = input.signal
+        if (!own) return running
+        if (own.aborted) return Promise.resolve({ ok: false, error: "Launch cancelled." })
+        return new Promise<LaunchResult>((done) => {
+          const onAbort = () => done({ ok: false, error: "Launch cancelled." })
+          own.addEventListener("abort", onAbort, { once: true })
+          void running.then((result) => {
+            own.removeEventListener("abort", onAbort)
+            done(result)
+          })
+        })
+      }
+      // Kept as the conversation's error, so the panel still shows it while the first launch goes on; never over
+      // that launch's own error.
+      if (!lastError.has(input.sessionID)) lastError.set(input.sessionID, ALREADY_STARTING)
+      return Promise.resolve({ ok: false, error: ALREADY_STARTING })
     }
     launchRequests.set(input.sessionID, request)
-    // Stop cancels this launch, wherever it stands.
+    launchesStarted.set(input.sessionID, (launchesStarted.get(input.sessionID) ?? 0) + 1)
+    // Stop cancels this launch, wherever it stands; the panel's Cancel names it by its ID.
     const cancel = new AbortController()
     cancels.set(input.sessionID, cancel)
+    launchIDs.set(input.sessionID, randomBytes(6).toString("hex"))
     const signal = input.signal ? AbortSignal.any([input.signal, cancel.signal]) : cancel.signal
     const launch = launchOnce({ ...input, signal }).finally(() => {
+      // The refusal of another scene only holds while this launch runs.
+      if (lastError.get(input.sessionID) === ALREADY_STARTING) lastError.delete(input.sessionID)
       pending.delete(input.sessionID)
       cancels.delete(input.sessionID)
       launchRequests.delete(input.sessionID)
+      launchIDs.delete(input.sessionID)
     })
     pending.set(input.sessionID, launch)
     return launch
@@ -214,54 +264,117 @@ export function createUsdLauncher(deps: {
 
   const launchOnce = async (input: LaunchInput): Promise<LaunchResult> => {
     const { sessionID, projectDir, signal, verifyOwnership } = input
+    // Another host attached since `before` wins; the previous one merely stopping or detaching does not.
+    const hostAttachedSince = (before: ReturnType<OfferRegistry["binding"]>) => {
+      const now = registry.binding(sessionID)
+      return !!now && (now.offerID !== before?.offerID || now.scriptHandle !== before?.scriptHandle)
+    }
     const effectiveSignal = signal ? AbortSignal.any([signal, disposeController.signal]) : disposeController.signal
     if (disposed || effectiveSignal.aborted) {
       return { ok: false, error: "Launch cancelled." }
     }
+    // A new try starts clean: the previous one's error is not this one's.
+    lastError.delete(sessionID)
+    // The binding as the user left it when asking, before any install: a host attached meanwhile wins.
+    const before = registry.binding(sessionID)
 
-    const binary = resolveUsdPrevisBinary(env)
+    // A wrong scene is said before any download, including the project scene chosen when none is named.
+    const explicit = input.scenePath?.trim() || (input.createNew ? "" : listProjectScenes(projectDir)[0]?.path)
+    const explicitPath = explicit
+      ? isAbsolute(explicit)
+        ? explicit
+        : resolve(projectDir || process.cwd(), explicit)
+      : ""
+    // One stat, then the header of an existing file is read (metadata alone proves nothing, and a Git LFS pointer
+    // is not a scene): a file removed meanwhile reads as missing, an unreadable path or a non-USD file as a problem,
+    // before any download.
+    let found: ReturnType<typeof statSync> | undefined
+    let unreadable = false
+    try {
+      found = explicitPath ? statSync(explicitPath, { throwIfNoEntry: false }) : undefined
+      if (found?.isFile()) unreadable = !hasUsdHeader(explicitPath)
+    } catch {
+      unreadable = true
+    }
+    const sceneProblem = !explicitPath
+      ? null
+      : !USD_EXTENSIONS.has(extname(explicitPath).toLowerCase())
+        ? "Scene path must end with .usd, .usda, .usdc or .usdz."
+        : unreadable
+          ? "Selected USD scene cannot be read as USD (unreadable, or not a USD file such as a Git LFS pointer)."
+          : found && !found.isFile()
+            ? "Selected USD scene is not a file."
+            : !found && !input.createNew
+              ? "Selected USD scene file does not exist."
+              : null
+    if (sceneProblem) {
+      lastError.set(sessionID, sceneProblem)
+      return { ok: false, error: sceneProblem }
+    }
+
     const runtimeDir = defaultRuntimeDir(env)
+    const running = installInFlight()
+    const missing = !resolveUsdPrevisBinary(env) || !hasValidRuntime(runtimeDir)
+    // A caller not allowed to install (the agent without its install permission) starts no install: it joins one
+    // in flight (its files may still be written), and a missing engine with none running is refused.
+    if (!running && missing && input.installAllowed === false) {
+      const msg = "The USD RTX engine is not installed: installing it needs the install permission."
+      lastError.set(sessionID, msg)
+      return { ok: false, error: msg }
+    }
+    if (running || missing) {
+      // First launch: the engine and its NVIDIA runtime install themselves (one install for the whole daemon,
+      // joined while it runs, even once its files start to appear). Stopping only stops this launch's wait.
+      waitingInstall.add(sessionID)
+      const installed = await new Promise<{ outcome: string; detail?: string } | null>((done) => {
+        const onAbort = () => done(null)
+        if (effectiveSignal.aborted) return onAbort()
+        effectiveSignal.addEventListener("abort", onAbort, { once: true })
+        // Always through the integration's own handler (WSL refusal), which joins an install in flight; a caller
+        // not allowed to install only joins the running one.
+        ;(input.installAllowed === false && running ? running : install())
+          .catch((error: unknown) => ({
+            outcome: "failed",
+            detail: error instanceof Error ? error.message : String(error),
+          }))
+          .then((result) => {
+            effectiveSignal.removeEventListener("abort", onAbort)
+            done(result)
+          })
+      })
+      waitingInstall.delete(sessionID)
+      if (!installed || disposed || effectiveSignal.aborted) return { ok: false, error: "Launch cancelled." }
+      if (installed.outcome !== "installed") {
+        const msg = installed.detail || "Installing the USD RTX engine failed."
+        lastError.set(sessionID, msg)
+        return { ok: false, error: msg }
+      }
+    }
+    const binary = resolveUsdPrevisBinary(env)
     if (!binary || !hasValidRuntime(runtimeDir)) {
-      const msg = "USD RTX is not installed yet. Click Install in Settings → Integrations."
+      const msg = "The USD RTX engine is still missing after its installation."
       lastError.set(sessionID, msg)
       return { ok: false, error: msg }
     }
 
     let scenePath: string
     let createIfMissing = false
-    if (typeof input.scenePath === "string" && input.scenePath.trim()) {
-      const raw = input.scenePath.trim()
-      scenePath = isAbsolute(raw) ? raw : resolve(projectDir || process.cwd(), raw)
-      const ext = extname(scenePath).toLowerCase()
-      if (!USD_EXTENSIONS.has(ext)) {
-        const msg = "Scene path must end with .usd, .usda, .usdc or .usdz."
-        lastError.set(sessionID, msg)
-        return { ok: false, error: msg }
-      }
+    if (explicitPath) {
+      scenePath = explicitPath
+      // Checked above; a scene removed during the install still opens as new only when asked.
       if (!existsSync(scenePath)) {
-        if (input.createNew) {
-          createIfMissing = true
-        } else {
+        if (!input.createNew) {
           const msg = "Selected USD scene file does not exist."
           lastError.set(sessionID, msg)
           return { ok: false, error: msg }
         }
-      }
-    } else if (input.createNew) {
-      scenePath = chooseNewScenePath(projectDir, env)
-      createIfMissing = true
-    } else {
-      const projectScenes = listProjectScenes(projectDir)
-      if (projectScenes[0]) {
-        scenePath = projectScenes[0].path
-      } else {
-        scenePath = chooseNewScenePath(projectDir, env)
         createIfMissing = true
       }
+    } else {
+      // Asked for a new scene, or the project has none.
+      scenePath = chooseNewScenePath(projectDir, env)
+      createIfMissing = true
     }
-
-    lastError.delete(sessionID)
-    const before = registry.binding(sessionID)
 
     const offerKey = `usd-managed-${randomBytes(8).toString("hex")}`
     launchingKeys.add(offerKey)
@@ -279,6 +392,8 @@ export function createUsdLauncher(deps: {
       ) {
         throw new Error("Launch cancelled or conversation ownership changed.")
       }
+      // A host attached meanwhile (e.g. during the install) wins before any engine starts or scene is written.
+      if (hostAttachedSince(before)) throw new Error("Another USD RTX host was attached while this one was starting.")
 
       const child = spawn(binary, args, {
         cwd: projectDir && existsSync(projectDir) ? projectDir : undefined,
@@ -381,9 +496,7 @@ export function createUsdLauncher(deps: {
         killChild()
         throw new Error("Launch cancelled or conversation ownership changed.")
       }
-      // Another host attached meanwhile wins; the previous one merely stopping or detaching does not.
-      const now = registry.binding(sessionID)
-      if (now && (now.offerID !== before?.offerID || now.scriptHandle !== before?.scriptHandle)) {
+      if (hostAttachedSince(before)) {
         killChild()
         throw new Error("Another USD RTX host was attached while this one was starting.")
       }
@@ -412,6 +525,8 @@ export function createUsdLauncher(deps: {
     verifyOwnership?: () => Promise<boolean>,
     cancelLaunch = false,
   ): Promise<{ ok: boolean }> => {
+    const errorAtStop = lastError.get(sessionID)
+    const launchesAtStop = launchesStarted.get(sessionID)
     const bound = registry.binding(sessionID)
     if (expectedOfferID && bound && bound.offerID !== expectedOfferID) {
       return { ok: false }
@@ -464,7 +579,14 @@ export function createUsdLauncher(deps: {
         }, 600)
       }
     }
-    lastError.delete(sessionID)
+    // Stop clears only the error it found, never one a launch running or ending meanwhile reported.
+    if (
+      !pending.has(sessionID) &&
+      launchesStarted.get(sessionID) === launchesAtStop &&
+      lastError.get(sessionID) === errorAtStop
+    ) {
+      lastError.delete(sessionID)
+    }
     return { ok: true }
   }
 
@@ -488,6 +610,14 @@ export function createUsdLauncher(deps: {
   }
 
   const isStarting = (sessionID: string) => pending.has(sessionID)
+  // The ID of the conversation's launch in progress, if any.
+  const launchID = (sessionID: string) => launchIDs.get(sessionID) ?? null
 
-  return { statusFor, isReservedOffer, isStarting, start, waitForLaunch, stop, dispose }
+  // The panel's Cancel: the launch it showed stops waiting (a shared install goes on for the others); a newer
+  // launch of the conversation is left alone.
+  const cancel = (sessionID: string, launchID: string) => {
+    if (launchIDs.get(sessionID) === launchID) cancels.get(sessionID)?.abort()
+  }
+
+  return { statusFor, isReservedOffer, isStarting, launchID, start, waitForLaunch, cancel, stop, dispose }
 }

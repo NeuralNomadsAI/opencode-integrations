@@ -7,7 +7,7 @@ const INTEGRATION = "usd"
 
 let ctx = codenomad.context()
 let state = null
-let launcher = { installed: true, starting: false, error: null, offers: [], scenes: [] }
+let launcher = { installed: true, installing: false, starting: false, error: null, offers: [], scenes: [] }
 let launching = false
 let directActive = false
 let tree = []
@@ -18,6 +18,8 @@ let stateSeq = 0
 // Bumped on each conversation switch: a reply from an earlier visit (even of the same conversation) is ignored.
 let visit = 0
 let earlyPush = null
+// A launch whose reply was lost: said until a read finds a launch or a host, a new launch, or another conversation.
+let lostLaunch = null
 let dragging = false
 let dragMode = "orbit"
 
@@ -33,7 +35,7 @@ function label(en, fr) {
   return isFr() ? fr : en
 }
 
-async function connectState(includeTree) {
+async function connectState(includeTree, inFollow) {
   if (!codenomad.viewport) return
   const seq = ++stateSeq
   const targetVisit = visit
@@ -42,10 +44,19 @@ async function connectState(includeTree) {
       integration: INTEGRATION,
       include_tree: !!includeTree,
     })
-    if (seq !== stateSeq || visit !== targetVisit) return
-    if (next && next.status !== "unavailable") {
+    // Superseded by a newer read (or another visit): that one decides, this one neither succeeded nor failed.
+    if (seq !== stateSeq || visit !== targetVisit) return null
+    // No answer at all (a transport error) is a failed read. A bare "unavailable" without launcher status (a
+    // refused or failed call) still means no host here, but says nothing about a launch in progress.
+    if (!next || typeof next !== "object") return false
+    // The host shown stays until the retries fail too (then `unanswered` clears it).
+    if (next.status === "unavailable" && !("installed" in next)) return false
+    // Every host answer names its offer: anything else is neither a host nor a launcher status.
+    if (next.status !== "unavailable" && typeof next.offer_id !== "string") return false
+    if (next.status !== "unavailable") {
       state = next
       launcher.error = null
+      lostLaunch = null
       directActive = !!(next.direct_stream || next.direct_shm)
       // The stream may have pushed a newer state of this host before this reply was handled.
       const pushed = earlyPush?.visit === visit ? earlyPush.state : null
@@ -60,23 +71,42 @@ async function connectState(includeTree) {
         tree = next.tree
       }
       if (!directActive) {
-        await fetchFrame(next)
+        // A missing picture is not a failed state read: the host answered.
+        try {
+          await fetchFrame(next)
+        } catch (_) {
+          // Thrown or rejected alike.
+        }
       }
     } else {
       state = null
       directActive = false
-      if (next && typeof next === "object") {
-        launcher = {
-          installed: next.installed !== false,
-          starting: !!next.starting,
-          error: typeof next.error === "string" ? next.error : null,
-          offers: Array.isArray(next.offers) ? next.offers : [],
-          scenes: Array.isArray(next.scenes) ? next.scenes : [],
-        }
-      }
+      applyLauncher(next)
+      // A lost launch reply is said by every idle read until a state explains where things stand (a launch found,
+      // a host); the state's own error comes first.
+      if (launcher.starting) lostLaunch = null
+      else if (lostLaunch && !launcher.error) launcher.error = lostLaunch
+      // Whatever read finds a launch in progress starts following it (one loop per visit); the loop's own reads
+      // do not re-arm it.
+      if (launcher.starting && !inFollow) void followLaunch(includeTree, targetVisit)
     }
+    return true
   } catch (_) {
-    // Keep last known state on transient hiccup.
+    // Keep last known state on transient hiccup; a superseded read decides nothing.
+    return seq !== stateSeq || visit !== targetVisit ? null : false
+  }
+}
+
+// The launcher status a reply carries (no host here).
+function applyLauncher(reply) {
+  launcher = {
+    installed: reply.installed !== false,
+    installing: !!reply.installing,
+    starting: !!reply.starting,
+    launch_id: typeof reply.launch_id === "string" ? reply.launch_id : null,
+    error: typeof reply.error === "string" ? reply.error : null,
+    offers: Array.isArray(reply.offers) ? reply.offers : [],
+    scenes: Array.isArray(reply.scenes) ? reply.scenes : [],
   }
 }
 
@@ -113,7 +143,7 @@ async function sendInput(payload, wantRemoteState) {
     }
     if (res && res.status !== "unavailable") {
       if (wantRemoteState) {
-        await connectState(inspectorOpen)
+        await refresh(inspectorOpen)
       } else {
         // A camera move answers with the host's new state (camera mode included): keep it while the panel still
         // shows that same host and has read no newer state since.
@@ -129,7 +159,7 @@ async function sendInput(payload, wantRemoteState) {
         await fetchFrame(state)
       }
     } else {
-      await connectState(inspectorOpen)
+      await refresh(inspectorOpen)
     }
   } catch (_) {
     // Ignore transient errors while host reloads.
@@ -182,8 +212,16 @@ codenomad.contextChanged.Connect((next) => {
   ctx = next || ctx
   if (ctx.sessionId !== prevSession) {
     visit += 1
+    lostLaunch = null
     state = null
-    launcher = { installed: launcher.installed, starting: false, error: null, offers: [], scenes: [] }
+    launcher = {
+      installed: launcher.installed,
+      installing: false,
+      starting: false,
+      error: null,
+      offers: [],
+      scenes: [],
+    }
     launching = false
     directActive = false
     tree = []
@@ -204,16 +242,16 @@ if (codenomad.viewport?.changed) {
         return
       }
       if (!ev.state.instance_id || ev.state.instance_id !== state.instance_id) {
-        void connectState(inspectorOpen)
+        void refresh(inspectorOpen)
         return
       }
       const prevRev = state.revision
       state = Object.assign({ offer_id: state.offer_id }, ev.state)
       directActive = true
-      if (inspectorOpen && prevRev !== state.revision) void connectState(inspectorOpen)
+      if (inspectorOpen && prevRev !== state.revision) void refresh(inspectorOpen)
       return
     }
-    void connectState(inspectorOpen)
+    void refresh(inspectorOpen)
   })
 }
 
@@ -221,58 +259,128 @@ function updateSettings(patch) {
   void sendInput(Object.assign({ kind: "settings" }, patch), true)
 }
 
-// RTX can outlast one call: each state call waits for this conversation's launch, so this loop paces itself.
-// Reads once more after the launch ends, in case its first read did not answer in time.
+// A launch (with a first install, gigabytes) can outlast many calls: each state call waits for it, so this loop
+// paces itself for as long as it runs. It reads once more after the launch ends, in case that read did not
+// answer in time, and gives up after a few failed reads in a row (Refresh resumes). One loop per visit.
+let following = null
+// The read that asked to follow while the loop ran (its `stateSeq` and tree choice), or null.
+let followAgain = null
 async function followLaunch(includeTree, targetVisit) {
-  let wasStarting = launcher.starting
-  for (let i = 0; i < 8 && !state && visit === targetVisit && (launcher.starting || wasStarting); i++) {
-    wasStarting = launcher.starting
-    await connectState(includeTree)
+  if (following === targetVisit) {
+    // Asked while this visit's loop runs (it may be about to stop): it goes on once it ends, as that read asked.
+    followAgain = { seq: stateSeq, includeTree }
+    return
   }
+  following = targetVisit
+  followAgain = null
+  try {
+    let wasStarting = launcher.starting
+    let failures = 0
+    // A failed read is retried (up to three in a row) even after the launch was last seen ending.
+    while (!state && visit === targetVisit && (launcher.starting || wasStarting || failures > 0) && failures < 3) {
+      wasStarting = launcher.starting
+      const seq = stateSeq + 1 // connectState takes it synchronously
+      const read = await connectState(includeTree, true)
+      // Superseded, even after it answered (checked here, where this loop resumes and decides): the newer read
+      // decides (and follows the launch again if it still runs).
+      if (read === null || seq !== stateSeq) break
+      failures = read === false ? failures + 1 : 0
+    }
+    if (failures >= 3 && visit === targetVisit && !state) unanswered()
+  } finally {
+    if (following === targetVisit) following = null
+  }
+  // Only if that read is still the latest: a newer one pending decides (and follows) itself.
+  const again = followAgain
+  if (again && again.seq === stateSeq && visit === targetVisit && !state && launcher.starting) {
+    void followLaunch(again.includeTree, targetVisit)
+  }
+}
+
+// Said rather than left on "Installing…", the idle launcher or a frozen picture with live-looking controls: a launch
+// or a host may well go on, Refresh shows where it stands.
+function unanswered() {
+  state = null
+  directActive = false
+  launcher = Object.assign({}, launcher, {
+    starting: false,
+    installing: false,
+    error: lostLaunch ? `${lostLaunch} ${UNANSWERED()}` : UNANSWERED(),
+  })
+}
+const UNANSWERED = () =>
+  label(
+    "USD RTX did not answer. Refresh to see where it stands.",
+    "USD RTX n'a pas répondu. Actualisez pour voir où il en est.",
+  )
+
+// Stops this conversation's launch from waiting (an install shared with others goes on).
+async function cancelLaunch(launchId) {
+  if (!codenomad.viewport) return
+  const targetVisit = visit
+  try {
+    await codenomad.viewport.input({ integration: INTEGRATION, kind: "cancel_launch", launch_id: launchId })
+  } catch (_) {
+    // The next state read shows where it stands.
+  }
+  // Another conversation shown meanwhile reads its own state.
+  if (visit === targetVisit) await refresh(false)
 }
 
 async function refresh(includeTree) {
   const targetVisit = visit
-  await connectState(includeTree)
-  await followLaunch(includeTree, targetVisit)
+  // A few tries: coming back to a conversation mid-launch, one failed read must not hide the launch.
+  let answered = false
+  for (let i = 0; i < 3 && visit === targetVisit && answered === false; i++) {
+    const seq = stateSeq + 1 // connectState takes it synchronously
+    answered = await connectState(includeTree)
+    // Superseded even after it answered (checked where this resumes and decides): the newer read decides.
+    if (seq !== stateSeq) answered = null
+  }
+  // Superseded (null): the newer read and its caller decide what is shown. A read that finds a launch follows it.
+  if (answered === false && visit === targetVisit) unanswered()
 }
 
 async function launchEngine(opts) {
-  if (launching || !codenomad.viewport) return
+  // A click from a launcher drawn before a host was confirmed launches nothing.
+  if (launching || state || !codenomad.viewport) return
   launching = true
+  let clicked = false
   launcher.error = null
+  lostLaunch = null
   const targetVisit = visit
+  const seq = stateSeq
   try {
-    const res = await codenomad.viewport.input(Object.assign({ integration: INTEGRATION, kind: "launch" }, opts || {}))
+    let res = null
+    let failed = null
+    try {
+      res = await codenomad.viewport.input(Object.assign({ integration: INTEGRATION, kind: "launch" }, opts || {}))
+    } catch (err) {
+      failed = String(err?.message || err || "")
+    }
     if (visit !== targetVisit) return
-    // Neither starting nor failed (the engine is up but its first read did not answer): ask for the state.
-    if (res && res.status === "unavailable" && !res.starting && typeof res.error !== "string") {
-      await refresh(inspectorOpen)
-    } else if (res && res.status === "unavailable") {
-      const starting = !!res.starting && !res.error
-      launcher = {
-        installed: res.installed !== false,
-        starting,
-        error: starting
-          ? null
-          : typeof res.error === "string"
-            ? res.error
-            : label("Failed to start USD RTX.", "Échec du démarrage."),
-        offers: Array.isArray(res.offers) ? res.offers : [],
-        scenes: Array.isArray(res.scenes) ? res.scenes : [],
-      }
+    // No launch status in the reply (rejected, empty, or a bare refusal): the launch may still have been accepted,
+    // the state says.
+    if (!res || typeof res !== "object" || !("installed" in res)) {
+      // Handed to whichever read decides next (see connectState), shown unless the state explains where things stand;
+      // a state read since the click already said (a launch it found, or a Cancel), so it is not re-armed.
+      if (seq === stateSeq && !state) lostLaunch = failed || label("Failed to start USD RTX.", "Échec du démarrage.")
+    }
+    // The reply carries the launch's status (starting or installing, its ID) or a refusal: shown at once, unless a
+    // state read since says newer. Then the state says where it stands, follows the launch, says when nothing answers.
+    // A host confirmed meanwhile (even by a read asked before the click) stays shown.
+    else if (!state && seq === stateSeq) {
       state = null
       directActive = false
-      await followLaunch(inspectorOpen, targetVisit)
-    } else {
-      await refresh(inspectorOpen)
+      applyLauncher(res)
     }
-  } catch (err) {
-    if (visit === targetVisit) {
-      launcher.error = String(err?.message || err || label("Failed to start USD RTX.", "Échec du démarrage."))
-    }
+    // The click is answered: from here the launch (if any) shows as `starting`, a refusal as the idle launcher (a
+    // new click may start meanwhile).
+    launching = false
+    clicked = true
+    await refresh(inspectorOpen)
   } finally {
-    if (visit === targetVisit) launching = false
+    if (!clicked && visit === targetVisit) launching = false
   }
 }
 
@@ -282,7 +390,7 @@ async function attachOffer(offerId) {
   try {
     await codenomad.viewport.input({ integration: INTEGRATION, kind: "attach_offer", offer_id: offerId })
     if (visit !== targetVisit) return
-    await connectState(inspectorOpen)
+    await refresh(inspectorOpen)
   } catch (_) {
     // Ignore transient attach error.
   }
@@ -301,13 +409,12 @@ async function stopEngine() {
     // Ignore transient disconnect while process exits.
   }
   if (visit !== targetVisit) return
-  state = null
-  directActive = false
+  // The host itself stays until a read says it is gone (a refused or unanswered Stop leaves it attached).
   settingsOpen = false
   inspectorOpen = false
   selectedPrim = null
   tree = []
-  await connectState(false)
+  await refresh(false)
 }
 
 function renderToolbar(s, wide) {
@@ -365,12 +472,12 @@ function renderToolbar(s, wide) {
       disabled: !s,
       onPress: () => {
         inspectorOpen = !inspectorOpen
-        if (inspectorOpen) void connectState(true)
+        if (inspectorOpen) void refresh(true)
       },
     }),
     ui.button("↻", {
       label: label("Reconnect viewport", "Reconnecter la vue"),
-      onPress: () => void connectState(inspectorOpen),
+      onPress: () => void refresh(inspectorOpen),
     }),
     ui.button(label("Stop", "Arrêter"), {
       disabled: !s,
@@ -534,10 +641,29 @@ function renderLauncher() {
   const children = [ui.text(label("USD RTX", "USD RTX"))]
 
   if (busy) {
-    children.push(ui.text(label("Starting USD RTX…", "Démarrage d'USD RTX…")))
-    if (!launching) {
-      children.push(ui.button(label("Refresh", "Actualiser"), { onPress: () => void refresh(false) }))
-    }
+    // Cancel names the launch shown when it was drawn, not whatever is current at the click.
+    const shownLaunch = launcher.launch_id
+    children.push(
+      ui.text(
+        launcher.installing
+          ? label("Installing the USD RTX engine…", "Installation du moteur USD RTX…")
+          : label("Starting USD RTX…", "Démarrage d'USD RTX…"),
+      ),
+    )
+    children.push(
+      ui.row(
+        { gap: 6 },
+        compact([
+          // Offered once the server reports the launch, so there is always something to cancel.
+          launcher.starting
+            ? ui.button(label("Cancel", "Annuler"), { onPress: () => void cancelLaunch(shownLaunch) })
+            : null,
+          launching ? null : ui.button(label("Refresh", "Actualiser"), { onPress: () => void refresh(false) }),
+        ]),
+      ),
+    )
+    // E.g. another scene refused while this launch goes on.
+    if (launcher.error) children.push(ui.text(launcher.error))
     return ui.col({ gap: 6, pad: 12 }, children)
   }
 
@@ -553,33 +679,32 @@ function renderLauncher() {
 
   if (!launcher.installed) {
     children.push(
-      ui.text(label("Install USD RTX in Settings → Integrations.", "Installez USD RTX dans Réglages → Intégrations.")),
+      ui.text(
+        label(
+          "The USD RTX engine installs itself on first launch.",
+          "Le moteur USD RTX s'installe au premier lancement.",
+        ),
+      ),
     )
-    children.push(
+  }
+  children.push(
+    ui.row({ gap: 6 }, [
+      ui.button(label("New scene", "Nouvelle scène"), {
+        onPress: () => void launchEngine({ new_scene: true }),
+      }),
       ui.button(label("Refresh", "Actualiser"), {
         onPress: () => void refresh(false),
       }),
-    )
-  } else {
-    children.push(
-      ui.row({ gap: 6 }, [
-        ui.button(label("New scene", "Nouvelle scène"), {
-          onPress: () => void launchEngine({ new_scene: true }),
+    ]),
+  )
+  if (launcher.scenes.length > 0) {
+    children.push(ui.text(label("Project scenes", "Scènes du projet")))
+    for (const scene of launcher.scenes.slice(0, 8)) {
+      children.push(
+        ui.button(scene.label, {
+          onPress: () => void launchEngine({ scene: scene.path }),
         }),
-        ui.button(label("Refresh", "Actualiser"), {
-          onPress: () => void refresh(false),
-        }),
-      ]),
-    )
-    if (launcher.scenes.length > 0) {
-      children.push(ui.text(label("Project scenes", "Scènes du projet")))
-      for (const scene of launcher.scenes.slice(0, 8)) {
-        children.push(
-          ui.button(scene.label, {
-            onPress: () => void launchEngine({ scene: scene.path }),
-          }),
-        )
-      }
+      )
     }
   }
 
@@ -596,6 +721,8 @@ module.exports = {
       discoveredSession = ctx?.sessionId
       void refresh(inspectorOpen)
     }
+    // No confirmed host: the launcher itself, not a viewport that may still hold a previous host's last picture.
+    if (!state) return renderLauncher()
     const wide = !!(ctx && (ctx.wide || ctx.layout === "floating"))
     const aspect =
       state?.settings?.width && state?.settings?.height ? state.settings.width / state.settings.height : 16 / 9
@@ -608,11 +735,11 @@ module.exports = {
         onZoom: handleZoom,
         onPress: handlePick,
       },
-      [renderLauncher()],
+      [],
     )
 
     const sidebars = compact([renderSettingsPanel(state), renderInspector()])
-    const main = ui.col({ grow: 1, gap: 4 }, compact([viewport, state ? renderToolbar(state, wide) : null]))
+    const main = ui.col({ grow: 1, gap: 4 }, [viewport, renderToolbar(state, wide)])
     if (!sidebars.length) return main
     const drawer = ui.col({ gap: 6 }, sidebars)
     return wide ? ui.row({ gap: 8 }, [main, drawer]) : ui.col({ gap: 4 }, [main, drawer])

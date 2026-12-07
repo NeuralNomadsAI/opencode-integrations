@@ -1,6 +1,6 @@
 {
   "name": "usd-previs",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "protocol": 1,
   "rpc": "neuralnomads.usd",
   "description": "Zero-Python OpenUSD RTX agentic host (ovstage + ovrtx + OpenCode Link)",

@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { type ChildProcess, spawn } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { delimiter, join } from "node:path"
@@ -109,31 +109,82 @@ export function inspectHost(
   return { kind: "found", version: readInstalledVersion(dataDir, runtimeDir) ?? "0.1.0" }
 }
 
+function killTree(child: ChildProcess) {
+  if (child.pid === undefined) return
+  try {
+    if (process.platform === "win32") {
+      // If taskkill cannot run or fails, the installer itself is still stopped.
+      const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true })
+      killer.on("error", () => child.kill("SIGKILL"))
+      killer.on("exit", (code) => {
+        if (code !== 0) child.kill("SIGKILL")
+      })
+    } else {
+      process.kill(-child.pid, "SIGKILL")
+    }
+  } catch {
+    child.kill("SIGKILL")
+  }
+}
+
 function runInstallRuntimeProcess(binaryPath: string, runtimeDir: string, env: NodeJS.ProcessEnv): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(binaryPath, ["install-runtime", "--dir", runtimeDir], {
       env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+      // Its own process group on Unix, so a timeout stops its downloads and extractions too.
+      detached: process.platform !== "win32",
     })
     let stderr = ""
     child.stderr?.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString("utf8")).slice(-2000)
     })
+    let timedOut = false
+    // A timeout stops the whole process tree and settles only once it is gone: the shared install is never
+    // released while something still writes the runtime.
     const timer = setTimeout(() => {
-      child.kill()
-      reject(new Error("NVIDIA runtime download timed out"))
+      timedOut = true
+      killTree(child)
     }, RUNTIME_INSTALL_TIMEOUT_MS)
     child.on("error", (err) => {
+      // After a timeout, a failed kill must not settle early: only `close` (the process gone) does.
+      if (timedOut) return
       clearTimeout(timer)
       reject(err)
     })
     child.on("close", (code) => {
       clearTimeout(timer)
-      if (code === 0) resolve()
+      if (timedOut) reject(new Error("NVIDIA runtime download timed out"))
+      else if (code === 0) resolve()
       else reject(new Error(stderr.trim() || `install-runtime exited with code ${code ?? 1}`))
     })
   })
+}
+
+const INSTALL_SYMBOL = Symbol.for("neuralnomads.usd.install")
+type InstallStore = Record<symbol, Promise<InstallHostOutput> | undefined>
+
+// The install in flight in this daemon, if any (every OpenCode location shares it).
+export function installInFlight(): Promise<InstallHostOutput> | undefined {
+  return (globalThis as unknown as InstallStore)[INSTALL_SYMBOL]
+}
+
+// One install at a time for the whole daemon: a second caller (a panel launch, the Install button, another
+// project) joins the running one instead of writing the same files concurrently.
+export function installHostShared(
+  marker: IntegrationMarker,
+  version: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<InstallHostOutput> {
+  const store = globalThis as unknown as InstallStore
+  const running = store[INSTALL_SYMBOL]
+  if (running) return running
+  const install = installHost(marker, version, env).finally(() => {
+    if (store[INSTALL_SYMBOL] === install) store[INSTALL_SYMBOL] = undefined
+  })
+  store[INSTALL_SYMBOL] = install
+  return install
 }
 
 export async function installHost(

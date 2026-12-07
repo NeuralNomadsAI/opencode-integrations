@@ -1,6 +1,6 @@
 {
   "name": "@neuralnomads/opencode-usd",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "OpenCode for USD RTX: agent-driven OpenUSD Composer & RTX viewport through an authenticated local usd-previs host (ovstage + ovrtx), with typed scene edits, undo, raycast picking, and live snapshots.",
   "license": "MIT",
   "type": "module",
@@ -63,8 +63,8 @@
       "protocol": 1,
       "range": "^0.1.0",
       "appVersions": ">=0.1.0",
-      "payload": "host/usd/opencode_link-0.1.2.zip",
-      "sha256": "69dd783745c3542887ca4f94bceacdd24f51473fa512edab602c5aba1ef4ff55"
+      "payload": "host/usd/opencode_link-0.1.3.zip",
+      "sha256": "64e0d11f176a17605de26dc8233cec8ae41a101a803f649016120279b1a4e489"
     }
   }
 }

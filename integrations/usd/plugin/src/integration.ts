@@ -11,7 +11,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 
 import { closedMessage, crashReport, silentMessage } from "./closed.ts"
-import { inspectHost, installHost } from "./host-install.ts"
+import { inspectHost, installHostShared } from "./host-install.ts"
 import {
   type AttachmentStorage,
   buildPluginTools,
@@ -51,6 +51,8 @@ const MAX_TEXT = 100_000
 // A panel answer's whole budget, below CodeNomad's 19 s panel call timeout; a launch wait leaves time to read.
 const PANEL_BUDGET_MS = 15_000
 const LAUNCH_WAIT_MS = 10_000
+// Everything a state answer does, its last ownership check included, ends by then (below the 19 s timeout).
+const ANSWER_BY_MS = 18_000
 // Host answers carry its context (directly, or under `state` for frames): only the panel's version-checked state
 // read may hand out the stream endpoint.
 const withoutStream = (out: unknown): unknown => {
@@ -165,7 +167,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       get: ctx.session?.get ? (input) => ctx.session.get(input as Parameters<typeof ctx.session.get>[0]) : undefined,
     },
     inspectHost: async () => inspectHost(env),
-    installHost: async () => installHost(marker, pkg.version, env),
+    installHost: async () => installHostShared(marker, pkg.version, env),
     wsl: deps.wsl,
   })
   const bindings = rpc.bindings as SessionBindings
@@ -183,6 +185,8 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     offerForKey: (offerKey) => attachments.offerForKey(offerKey),
     rememberAttachment: (sessionID) => attachments.remember(sessionID),
     forgetAttachment: (sessionID) => attachments.forget(sessionID),
+    // The Install button's own path: refused under WSL, one install for the whole daemon.
+    install: () => rpc.handlers.installHost?.(undefined) as Promise<{ outcome: string; detail?: string }>,
   })
   const offerInstanceIds = new Map<string, string>()
 
@@ -209,6 +213,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     requestTimeoutMs: options.requestTimeoutMs,
     hostError,
     isReserved: (offerID) => launcher.isReservedOffer(offerID),
+    isLaunching: (sessionID) => launcher.isStarting(sessionID),
   })
   const { callHost, maintain, ticket } = hostSession
 
@@ -360,20 +365,31 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
       if (!sessionID) return { status: "unavailable" }
       const budget = panelBudget(context?.signal)
-      // While this conversation's engine starts, wait for it (so the panel can keep asking without a timer) and
-      // never auto-attach another host meanwhile.
-      if (launcher.isStarting(sessionID) && (await verifyOwnership(sessionID, budget))) {
+      // The last check's deadline: the answer still arrives within CodeNomad's panel call timeout.
+      const answerBy = AbortSignal.timeout(ANSWER_BY_MS)
+      const lastCheck = context?.signal ? AbortSignal.any([context.signal, answerBy]) : answerBy
+      // While this conversation's engine starts with no host attached, wait for it (so the panel can keep asking
+      // without a timer); a host already attached is read at once, with the whole budget.
+      if (
+        launcher.isStarting(sessionID) &&
+        !registry.binding(sessionID) &&
+        (await verifyOwnership(sessionID, budget)) &&
+        // Again after that wait: a host attached meanwhile is read at once.
+        !registry.binding(sessionID)
+      ) {
         await launcher.waitForLaunch(sessionID, LAUNCH_WAIT_MS, budget)
       }
-      if (!launcher.isStarting(sessionID)) {
+      // A host already attached (even one attached during a launch) is read; a launching conversation auto-attaches
+      // nothing (the host session checks it at the attach itself, whenever the read began).
+      if (!launcher.isStarting(sessionID) || registry.binding(sessionID)) {
         const live = (await readViewportState(input, budget)) as { status?: unknown } | null
         if (live && live.status !== "unavailable") return live
       }
-      // Taken with nothing awaited since the read decision: a launch ending during the check below still reports
-      // `starting`, so the panel asks again instead of stopping on the launcher.
-      const status = launcher.statusFor(sessionID, locationDir())
-      if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
-      return { status: "unavailable", ...status }
+      if (!(await verifyOwnership(sessionID, lastCheck))) return { status: "unavailable" }
+      // Taken after the last await (an install failing meanwhile reports its own error). A host attached (by a
+      // launch ending meanwhile, or one that did not answer): a failed read the panel retries, then reads it.
+      if (registry.binding(sessionID)) return { status: "unavailable" }
+      return { status: "unavailable", ...launcher.statusFor(sessionID, locationDir()) }
     },
     viewportFrame: (input, context) => callBoundViewport("viewport_frame", input, context?.signal),
     viewportInput: async (input, context) => {
@@ -392,28 +408,28 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
           projectDir,
           verifyOwnership: () => verifyOwnership(sessionID),
         })
-        const budget = panelBudget(context?.signal)
-        // This request's own answer (a refusal comes at once), or the conversation's launch still running.
-        const launched = await Promise.race([
-          launch,
-          launcher.waitForLaunch(sessionID, LAUNCH_WAIT_MS, budget).then(() => null),
-        ])
-        if (!launched) {
-          if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
-          return { status: "unavailable", ...launcher.statusFor(sessionID, projectDir) }
-        }
-        if (!launched.ok) {
-          if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
-          return {
-            status: "unavailable",
-            ...launcher.statusFor(sessionID, projectDir),
-            error: launched.error,
-          }
-        }
-        // Only viewportState hands out the stream endpoint.
-        return withoutStream(
-          await callBoundViewport("context", { sessionID, expected_offer_id: launched.offerID }, budget),
-        )
+        // Answered at once with the launch's status (starting or installing, its ID for Cancel), or the refusal
+        // that is already settled; the panel then follows the launch through viewportState.
+        // A refusal names the launch it waited on (the one running when it was asked).
+        const waitedOn = launcher.launchID(sessionID)
+        const refused = await Promise.race([launch, Promise.resolve(null)])
+        if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
+        // Taken after the last await: an install failing meanwhile is reported, not a stale `starting`.
+        const status = launcher.statusFor(sessionID, projectDir)
+        // The conversation's own error (e.g. the first launch's real failure) comes before this call's refusal, which
+        // holds only while the launch it waited on still runs.
+        return refused && !refused.ok
+          ? {
+              status: "unavailable",
+              ...status,
+              error: status.error ?? (waitedOn && status.launch_id === waitedOn ? refused.error : null),
+            }
+          : { status: "unavailable", ...status }
+      }
+      if (rec.kind === "cancel_launch") {
+        if (!sessionID || !(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
+        if (typeof rec.launch_id === "string") launcher.cancel(sessionID, rec.launch_id)
+        return { status: "unavailable", ...launcher.statusFor(sessionID, locationDir()) }
       }
       if (rec.kind === "attach_offer") {
         const offerID = typeof rec.offer_id === "string" ? rec.offer_id : ""
@@ -547,6 +563,10 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       if (action === "start") {
         const target = typeof args.path === "string" && args.path ? args.path : "Start USD RTX engine"
         await assert(context, PERMISSIONS.apply, [target])
+        // Installing the engine (a binary and its NVIDIA runtime) asks for its own permission; without it asked
+        // here, the launch installs nothing (even if the engine disappears meanwhile).
+        const installAllowed = inspectHost(env).kind !== "found"
+        if (installAllowed) await assert(context, PERMISSIONS.install, ["Install the USD RTX engine"])
         if (!(await verifyOwnership(context.sessionID, context.signal))) {
           throw new Error("This conversation's ownership is unverifiable: try again.")
         }
@@ -557,6 +577,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
           projectDir: locationDir(),
           signal: context.signal,
           verifyOwnership: () => verifyOwnership(context.sessionID, context.signal),
+          installAllowed,
         })
         if (!launched.ok) throw new Error(launched.error)
         return json(launched)
