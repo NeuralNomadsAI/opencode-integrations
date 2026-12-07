@@ -113,7 +113,12 @@ function killTree(child: ChildProcess) {
   if (child.pid === undefined) return
   try {
     if (process.platform === "win32") {
-      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true })
+      // If taskkill cannot run or fails, the installer itself is still stopped.
+      const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true })
+      killer.on("error", () => child.kill("SIGKILL"))
+      killer.on("exit", (code) => {
+        if (code !== 0) child.kill("SIGKILL")
+      })
     } else {
       process.kill(-child.pid, "SIGKILL")
     }

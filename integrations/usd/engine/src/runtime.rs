@@ -97,17 +97,27 @@ pub fn install_runtime(dest: &Path) -> Result<RuntimePaths> {
     if !ovstage_dir.join("bin").exists() {
         let zip = dest.join("ovstage-0.4.0.zip");
         println!("Téléchargement d'ovstage 0.4.0 depuis NVIDIA GitHub Releases...");
-        download_and_extract(OVSTAGE_URL, &zip, &ovstage_dir)?;
+        install_part(OVSTAGE_URL, &zip, &ovstage_dir)?;
     }
     if has_valid_runtime(dest).is_none() {
         let zip = dest.join("ovrtx-0.7.0.zip");
         println!("Téléchargement d'ovrtx 0.7.0 depuis NVIDIA GitHub Releases...");
-        download_and_extract(OVRTX_URL, &zip, &ovrtx_dir)?;
+        install_part(OVRTX_URL, &zip, &ovrtx_dir)?;
     }
 
     println!("Runtime NVIDIA installé dans {}", dest.display());
     has_valid_runtime(dest)
         .ok_or_else(|| anyhow::anyhow!("Runtime NVIDIA incomplet après extraction dans {}", dest.display()))
+}
+
+/// Extracts into `<dir>.partial` and renames it to `dir` only once complete: an interrupted install (timeout,
+/// crash) never leaves a part that the next try would take for installed.
+fn install_part(url: &str, zip_path: &Path, dir: &Path) -> Result<()> {
+    let partial = dir.with_extension("partial");
+    let _ = std::fs::remove_dir_all(&partial);
+    download_and_extract(url, zip_path, &partial)?;
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::rename(&partial, dir).with_context(|| format!("installation de {}", dir.display()))
 }
 
 #[cfg(target_os = "windows")]

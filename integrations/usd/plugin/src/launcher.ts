@@ -26,6 +26,7 @@ export type LauncherStatus = {
   installed: boolean
   installing: boolean
   starting: boolean
+  launch_id: string | null
   error: string | null
   offers: Array<{ offerID: string; label: string }>
   scenes: SceneOption[]
@@ -124,6 +125,7 @@ export function createUsdLauncher(deps: {
   const pending = new Map<string, Promise<LaunchResult>>()
   const cancels = new Map<string, AbortController>()
   const launchRequests = new Map<string, string>()
+  const launchIDs = new Map<string, string>()
   const lastError = new Map<string, string>()
   const launchingKeys = sharedLaunchingKeys()
   const stoppingOffers = sharedStoppingOffers()
@@ -158,6 +160,7 @@ export function createUsdLauncher(deps: {
       installed,
       installing: installInFlight() !== undefined && pending.has(sessionID),
       starting: pending.has(sessionID),
+      launch_id: launchIDs.get(sessionID) ?? null,
       error: lastError.get(sessionID) ?? null,
       offers,
       scenes: listProjectScenes(projectDir),
@@ -184,14 +187,16 @@ export function createUsdLauncher(deps: {
         : Promise.resolve({ ok: false, error: "USD RTX is already starting another scene." })
     }
     launchRequests.set(input.sessionID, request)
-    // Stop cancels this launch, wherever it stands.
+    // Stop cancels this launch, wherever it stands; the panel's Cancel names it by its ID.
     const cancel = new AbortController()
     cancels.set(input.sessionID, cancel)
+    launchIDs.set(input.sessionID, randomBytes(6).toString("hex"))
     const signal = input.signal ? AbortSignal.any([input.signal, cancel.signal]) : cancel.signal
     const launch = launchOnce({ ...input, signal }).finally(() => {
       pending.delete(input.sessionID)
       cancels.delete(input.sessionID)
       launchRequests.delete(input.sessionID)
+      launchIDs.delete(input.sessionID)
     })
     pending.set(input.sessionID, launch)
     return launch
@@ -520,8 +525,11 @@ export function createUsdLauncher(deps: {
 
   const isStarting = (sessionID: string) => pending.has(sessionID)
 
-  // The panel's Cancel: this conversation's launch stops waiting (a shared install goes on for the others).
-  const cancel = (sessionID: string) => cancels.get(sessionID)?.abort()
+  // The panel's Cancel: the launch it showed stops waiting (a shared install goes on for the others); a newer
+  // launch of the conversation is left alone.
+  const cancel = (sessionID: string, launchID: string) => {
+    if (launchIDs.get(sessionID) === launchID) cancels.get(sessionID)?.abort()
+  }
 
   return { statusFor, isReservedOffer, isStarting, start, waitForLaunch, cancel, stop, dispose }
 }

@@ -419,7 +419,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       }
       if (rec.kind === "cancel_launch") {
         if (!sessionID || !(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
-        launcher.cancel(sessionID)
+        if (typeof rec.launch_id === "string") launcher.cancel(sessionID, rec.launch_id)
         return { status: "unavailable", ...launcher.statusFor(sessionID, locationDir()) }
       }
       if (rec.kind === "attach_offer") {

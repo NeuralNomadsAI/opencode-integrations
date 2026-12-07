@@ -77,6 +77,7 @@ async function connectState(includeTree) {
         installed: next.installed !== false,
         installing: !!next.installing,
         starting: !!next.starting,
+        launch_id: typeof next.launch_id === "string" ? next.launch_id : null,
         error: typeof next.error === "string" ? next.error : null,
         offers: Array.isArray(next.offers) ? next.offers : [],
         scenes: Array.isArray(next.scenes) ? next.scenes : [],
@@ -251,6 +252,17 @@ async function followLaunch(includeTree, targetVisit) {
       wasStarting = launcher.starting
       failures = (await connectState(includeTree)) ? 0 : failures + 1
     }
+    if (failures >= 3 && visit === targetVisit && !state) {
+      // Said rather than left on "Installing…": the launch may well go on, Refresh shows where it stands.
+      launcher = Object.assign({}, launcher, {
+        starting: false,
+        installing: false,
+        error: label(
+          "Lost track of the launch. Refresh to see where it stands.",
+          "Suivi du lancement perdu. Actualisez pour voir où il en est.",
+        ),
+      })
+    }
   } finally {
     if (following === targetVisit) following = null
   }
@@ -260,7 +272,7 @@ async function followLaunch(includeTree, targetVisit) {
 async function cancelLaunch() {
   if (!codenomad.viewport) return
   try {
-    await codenomad.viewport.input({ integration: INTEGRATION, kind: "cancel_launch" })
+    await codenomad.viewport.input({ integration: INTEGRATION, kind: "cancel_launch", launch_id: launcher.launch_id })
   } catch (_) {
     // The next state read shows where it stands.
   }
@@ -293,6 +305,7 @@ async function launchEngine(opts) {
         installed: res.installed !== false,
         installing: !!res.installing,
         starting,
+        launch_id: typeof res.launch_id === "string" ? res.launch_id : null,
         error: starting
           ? null
           : typeof res.error === "string"
