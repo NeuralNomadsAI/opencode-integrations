@@ -183,6 +183,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     offerForKey: (offerKey) => attachments.offerForKey(offerKey),
     rememberAttachment: (sessionID) => attachments.remember(sessionID),
     forgetAttachment: (sessionID) => attachments.forget(sessionID),
+    install: () => installHost(marker, pkg.version, env),
   })
   const offerInstanceIds = new Map<string, string>()
 

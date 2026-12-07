@@ -7,7 +7,7 @@ const INTEGRATION = "usd"
 
 let ctx = codenomad.context()
 let state = null
-let launcher = { installed: true, starting: false, error: null, offers: [], scenes: [] }
+let launcher = { installed: true, installing: false, starting: false, error: null, offers: [], scenes: [] }
 let launching = false
 let directActive = false
 let tree = []
@@ -68,6 +68,7 @@ async function connectState(includeTree) {
       if (next && typeof next === "object") {
         launcher = {
           installed: next.installed !== false,
+          installing: !!next.installing,
           starting: !!next.starting,
           error: typeof next.error === "string" ? next.error : null,
           offers: Array.isArray(next.offers) ? next.offers : [],
@@ -183,7 +184,14 @@ codenomad.contextChanged.Connect((next) => {
   if (ctx.sessionId !== prevSession) {
     visit += 1
     state = null
-    launcher = { installed: launcher.installed, starting: false, error: null, offers: [], scenes: [] }
+    launcher = {
+      installed: launcher.installed,
+      installing: false,
+      starting: false,
+      error: null,
+      offers: [],
+      scenes: [],
+    }
     launching = false
     directActive = false
     tree = []
@@ -252,6 +260,7 @@ async function launchEngine(opts) {
       const starting = !!res.starting && !res.error
       launcher = {
         installed: res.installed !== false,
+        installing: !!res.installing,
         starting,
         error: starting
           ? null
@@ -534,7 +543,13 @@ function renderLauncher() {
   const children = [ui.text(label("USD RTX", "USD RTX"))]
 
   if (busy) {
-    children.push(ui.text(label("Starting USD RTX…", "Démarrage d'USD RTX…")))
+    children.push(
+      ui.text(
+        launcher.installing
+          ? label("Installing the USD RTX engine…", "Installation du moteur USD RTX…")
+          : label("Starting USD RTX…", "Démarrage d'USD RTX…"),
+      ),
+    )
     if (!launching) {
       children.push(ui.button(label("Refresh", "Actualiser"), { onPress: () => void refresh(false) }))
     }
@@ -553,33 +568,32 @@ function renderLauncher() {
 
   if (!launcher.installed) {
     children.push(
-      ui.text(label("Install USD RTX in Settings → Integrations.", "Installez USD RTX dans Réglages → Intégrations.")),
+      ui.text(
+        label(
+          "The USD RTX engine installs itself on first launch.",
+          "Le moteur USD RTX s'installe au premier lancement.",
+        ),
+      ),
     )
-    children.push(
+  }
+  children.push(
+    ui.row({ gap: 6 }, [
+      ui.button(label("New scene", "Nouvelle scène"), {
+        onPress: () => void launchEngine({ new_scene: true }),
+      }),
       ui.button(label("Refresh", "Actualiser"), {
         onPress: () => void refresh(false),
       }),
-    )
-  } else {
-    children.push(
-      ui.row({ gap: 6 }, [
-        ui.button(label("New scene", "Nouvelle scène"), {
-          onPress: () => void launchEngine({ new_scene: true }),
+    ]),
+  )
+  if (launcher.scenes.length > 0) {
+    children.push(ui.text(label("Project scenes", "Scènes du projet")))
+    for (const scene of launcher.scenes.slice(0, 8)) {
+      children.push(
+        ui.button(scene.label, {
+          onPress: () => void launchEngine({ scene: scene.path }),
         }),
-        ui.button(label("Refresh", "Actualiser"), {
-          onPress: () => void refresh(false),
-        }),
-      ]),
-    )
-    if (launcher.scenes.length > 0) {
-      children.push(ui.text(label("Project scenes", "Scènes du projet")))
-      for (const scene of launcher.scenes.slice(0, 8)) {
-        children.push(
-          ui.button(scene.label, {
-            onPress: () => void launchEngine({ scene: scene.path }),
-          }),
-        )
-      }
+      )
     }
   }
 

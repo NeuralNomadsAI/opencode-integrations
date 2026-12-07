@@ -23,6 +23,7 @@ export type SceneOption = { label: string; path: string }
 
 export type LauncherStatus = {
   installed: boolean
+  installing: boolean
   starting: boolean
   error: string | null
   offers: Array<{ offerID: string; label: string }>
@@ -114,8 +115,10 @@ export function createUsdLauncher(deps: {
   offerForKey: (offerKey: string) => string | null
   rememberAttachment: (sessionID: string) => Promise<void>
   forgetAttachment: (sessionID: string) => Promise<void>
+  install: () => Promise<{ outcome: string; detail?: string }>
 }) {
-  const { env, registry, offerForKey, rememberAttachment, forgetAttachment } = deps
+  const { env, registry, offerForKey, rememberAttachment, forgetAttachment, install } = deps
+  let installing: Promise<{ outcome: string; detail?: string }> | undefined
   // Every spawned engine by its offer key, so a later launch never orphans an earlier one.
   const managed = new Map<string, ManagedProcess>()
   const pending = new Map<string, Promise<LaunchResult>>()
@@ -153,6 +156,7 @@ export function createUsdLauncher(deps: {
       .map((offer) => ({ offerID: offer.offerID, label: offer.label }))
     return {
       installed,
+      installing: installing !== undefined && pending.has(sessionID),
       starting: pending.has(sessionID),
       error: lastError.get(sessionID) ?? null,
       offers,
@@ -219,10 +223,26 @@ export function createUsdLauncher(deps: {
       return { ok: false, error: "Launch cancelled." }
     }
 
-    const binary = resolveUsdPrevisBinary(env)
     const runtimeDir = defaultRuntimeDir(env)
+    if (!resolveUsdPrevisBinary(env) || !hasValidRuntime(runtimeDir)) {
+      // First launch: the engine and its NVIDIA runtime install themselves, once for every conversation.
+      installing ??= install().finally(() => {
+        installing = undefined
+      })
+      const installed = await installing.catch((error: unknown) => ({
+        outcome: "failed",
+        detail: error instanceof Error ? error.message : String(error),
+      }))
+      if (installed.outcome !== "installed") {
+        const msg = installed.detail || "Installing the USD RTX engine failed."
+        lastError.set(sessionID, msg)
+        return { ok: false, error: msg }
+      }
+      if (disposed || effectiveSignal.aborted) return { ok: false, error: "Launch cancelled." }
+    }
+    const binary = resolveUsdPrevisBinary(env)
     if (!binary || !hasValidRuntime(runtimeDir)) {
-      const msg = "USD RTX is not installed yet. Click Install in Settings → Integrations."
+      const msg = "The USD RTX engine is still missing after its installation."
       lastError.set(sessionID, msg)
       return { ok: false, error: msg }
     }
