@@ -304,12 +304,18 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
       { outcome: "accepted" },
     )
 
-    const autoAttached = (await plugin.rpc("viewportState", { sessionID: "ses_test" })) as { document: string }
+    const autoAttached = (await plugin.rpc("viewportState", { sessionID: "ses_test" })) as {
+      document: string
+      offer_id: string
+    }
     assert.equal(autoAttached.document, "hero.usda")
+    assert.ok(autoAttached.offer_id)
+    assert.equal(plugin.registry.offerIDForKey("usd-1"), autoAttached.offer_id)
 
     const stopped = (await plugin.rpc("viewportInput", {
       sessionID: "ses_test",
       kind: "stop",
+      expected_offer_id: autoAttached.offer_id,
     })) as { status: string }
     assert.equal(stopped.status, "unavailable")
     assert.equal(shutdownCalled, true)
@@ -352,13 +358,24 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
       sessionID: "ses_other",
       kind: "attach_offer",
       offer_id: altOffer.offerID,
-    })) as { document: string }
+    })) as { document: string; offer_id: string }
     assert.equal(attached.document, "alt.usda")
+    assert.equal(attached.offer_id, altOffer.offerID)
 
-    // Bound session receives viewport_input normally.
+    // Commands carrying a stale expected_offer_id from another host are rejected before reaching the new host.
+    const staleCmd = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_other",
+      kind: "undo",
+      expected_offer_id: autoAttached.offer_id,
+    })) as { status: string }
+    assert.equal(staleCmd.status, "unavailable")
+    assert.equal(host2Inputs, 0)
+
+    // Bound session receives viewport_input when expected_offer_id matches.
     const boundCmd = (await plugin.rpc("viewportInput", {
       sessionID: "ses_other",
       kind: "undo",
+      expected_offer_id: attached.offer_id,
     })) as { camera_mode: string }
     assert.equal(boundCmd.camera_mode, "user")
     assert.equal(host2Inputs, 1)

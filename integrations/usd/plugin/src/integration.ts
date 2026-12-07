@@ -151,15 +151,29 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     now: deps.now,
     owns: (sessionID) => bindings.snapshot(sessionID),
   })
-  const resolveSessionDir = async (sessionID: string): Promise<string | undefined> => {
-    if (sessionID && ctx.session?.get) {
+  const resolveSessionDir = async (sessionID: string, signal?: AbortSignal): Promise<string | undefined> => {
+    if (sessionID && ctx.session?.get && !signal?.aborted) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let onAbort: (() => void) | undefined
       try {
-        const info = (await ctx.session.get({ sessionID } as Parameters<typeof ctx.session.get>[0])) as {
-          directory?: unknown
-        } | null
-        if (typeof info?.directory === "string" && info.directory) return info.directory
+        const bounded = new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), 2_000)
+          onAbort = () => resolve(null)
+          signal?.addEventListener("abort", onAbort, { once: true })
+        })
+        const info = (await Promise.race([
+          ctx.session.get({ sessionID } as Parameters<typeof ctx.session.get>[0]),
+          bounded,
+        ])) as { directory?: unknown; location?: { directory?: unknown } } | null
+        if (!signal?.aborted) {
+          if (typeof info?.directory === "string" && info.directory) return info.directory
+          if (typeof info?.location?.directory === "string" && info.location.directory) return info.location.directory
+        }
       } catch {
         // Fall back to plugin context directory.
+      } finally {
+        clearTimeout(timer)
+        if (onAbort) signal?.removeEventListener("abort", onAbort)
       }
     }
     return ctx.location?.directory
@@ -194,7 +208,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     requestTimeoutMs: options.requestTimeoutMs,
     hostError,
   })
-  const { callHost, maintain } = hostSession
+  const { callHost, maintain, ticket } = hostSession
 
   const viewportSignal = (signal?: AbortSignal) => {
     const timeout = AbortSignal.timeout(15_000)
@@ -206,11 +220,12 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     return Boolean(authority && !signal?.aborted && registry.current(authority))
   }
 
-  // Read-only state discovery: goes through hostSession.callHost so opening the panel restores a saved
-  // attachment or auto-attaches the sole free compatible host (same as a first tool call).
+  // Read-only state discovery: goes through hostSession.ticket + callHost so opening the panel restores a saved
+  // attachment or auto-attaches the sole free compatible host (same as a first tool call) and tags the response
+  // with the exact offer_id that answered.
   const readViewportState = async (input: unknown, signal?: AbortSignal): Promise<unknown> => {
     const payload = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>
-    const { sessionID, integration: _int, script_handle: _sh, ...params } = payload
+    const { sessionID, integration: _int, script_handle: _sh, expected_offer_id: _eo, ...params } = payload
     if (typeof sessionID !== "string" || !sessionID) return { status: "unavailable" }
     const context = {
       sessionID,
@@ -218,34 +233,53 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       messageID: "panel",
       id: "panel",
       signal: viewportSignal(signal),
-    }
+    } as unknown as ToolContext
     try {
-      return await callHost(context as unknown as ToolContext, "context", { session_id: sessionID, ...params }, 10_000)
+      const held = await ticket(context)
+      const out = await callHost(context, "context", { session_id: sessionID, ...params }, 10_000, held)
+      const current = registry.binding(sessionID)
+      if (!current || current.offerID !== held.bound.offerID || current.scriptHandle !== held.bound.scriptHandle) {
+        return { status: "unavailable" }
+      }
+      return out && typeof out === "object"
+        ? { ...(out as Record<string, unknown>), offer_id: held.bound.offerID }
+        : out
     } catch {
       return { status: "unavailable" }
     }
   }
 
   // Frames and commands act only on an already-bound verified host: never silently auto-attach another host
-  // if the previously viewed one disappeared.
+  // if the previously viewed one disappeared, and honor expected_offer_id when the panel names the host it displays.
   const callBoundViewport = async (
     method: "context" | "viewport_frame" | "viewport_input" | "viewport_settings" | "focus" | "open_scene",
     input: unknown,
     signal?: AbortSignal,
   ): Promise<unknown> => {
     const payload = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>
-    const { sessionID, integration: _int, script_handle: _sh, ...params } = payload
+    const { sessionID, integration: _int, script_handle: _sh, expected_offer_id: expectedOfferID, ...params } = payload
     if (typeof sessionID !== "string" || !sessionID) return { status: "unavailable" }
     const callSignal = viewportSignal(signal)
     try {
       const { authority, bound } = await bindings.binding(sessionID, callSignal)
       if (callSignal.aborted || !registry.current(authority)) return { status: "unavailable" }
-      return await requestHost(
+      if (typeof expectedOfferID === "string" && expectedOfferID && bound.offerID !== expectedOfferID) {
+        return { status: "unavailable" }
+      }
+      const out = await requestHost(
         bound.endpoint,
         method,
         { ...params, session_id: sessionID, script_handle: bound.scriptHandle },
         { signal: callSignal, timeoutMs: 10_000 },
       )
+      if (method === "context") {
+        const current = registry.binding(sessionID)
+        if (!current || current.offerID !== bound.offerID || current.scriptHandle !== bound.scriptHandle) {
+          return { status: "unavailable" }
+        }
+        return out && typeof out === "object" ? { ...(out as Record<string, unknown>), offer_id: bound.offerID } : out
+      }
+      return out
     } catch {
       return { status: "unavailable" }
     }
@@ -273,7 +307,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         const live = (await readViewportState(input, context?.signal)) as { status?: unknown } | null
         if (live && live.status !== "unavailable") return live
       }
-      const projectDir = await resolveSessionDir(sessionID)
+      const projectDir = await resolveSessionDir(sessionID, context?.signal)
       return {
         status: "unavailable",
         ...launcher.statusFor(sessionID, projectDir),
@@ -286,7 +320,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       if (rec.kind === "launch") {
         if (!sessionID) return { status: "error", error: "Missing sessionID." }
         if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
-        const projectDir = await resolveSessionDir(sessionID)
+        const projectDir = await resolveSessionDir(sessionID, context?.signal)
         const launched = await launcher.start({
           sessionID,
           scenePath: typeof rec.scene === "string" ? rec.scene : undefined,
@@ -302,7 +336,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
             error: launched.error,
           }
         }
-        return callBoundViewport("context", { sessionID }, context?.signal)
+        return callBoundViewport("context", { sessionID, expected_offer_id: launched.offerID }, context?.signal)
       }
       if (rec.kind === "attach_offer") {
         const offerID = typeof rec.offer_id === "string" ? rec.offer_id : ""
@@ -314,17 +348,20 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
             : null
         if (attached?.outcome === "attached") {
           await attachments.remember(sessionID)
-          return callBoundViewport("context", { sessionID }, context?.signal)
+          return callBoundViewport("context", { sessionID, expected_offer_id: offerID }, context?.signal)
         }
-        const projectDir = await resolveSessionDir(sessionID)
+        const projectDir = await resolveSessionDir(sessionID, context?.signal)
         return {
           status: "unavailable",
           ...launcher.statusFor(sessionID, projectDir),
         }
       }
       if (rec.kind === "stop") {
-        if (sessionID && (await verifyOwnership(sessionID, context?.signal))) await launcher.stop(sessionID)
-        const projectDir = await resolveSessionDir(sessionID)
+        const expectedOfferID = typeof rec.expected_offer_id === "string" ? rec.expected_offer_id : undefined
+        if (sessionID && (await verifyOwnership(sessionID, context?.signal))) {
+          await launcher.stop(sessionID, expectedOfferID)
+        }
+        const projectDir = await resolveSessionDir(sessionID, context?.signal)
         return {
           status: "unavailable",
           ...launcher.statusFor(sessionID, projectDir),
@@ -429,7 +466,10 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       if (action === "start") {
         const target = typeof args.path === "string" && args.path ? args.path : "Start USD RTX engine"
         await assert(context, PERMISSIONS.apply, [target])
-        const projectDir = await resolveSessionDir(context.sessionID)
+        if (!(await verifyOwnership(context.sessionID, context.signal))) {
+          throw new Error("This conversation's ownership is unverifiable: try again.")
+        }
+        const projectDir = await resolveSessionDir(context.sessionID, context.signal)
         const launched = await launcher.start({
           sessionID: context.sessionID,
           scenePath: typeof args.path === "string" ? args.path : undefined,
@@ -443,6 +483,9 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       }
       if (action === "stop") {
         await assert(context, PERMISSIONS.apply, ["Stop USD RTX engine"])
+        if (!(await verifyOwnership(context.sessionID, context.signal))) {
+          throw new Error("This conversation's ownership is unverifiable: try again.")
+        }
         return json(await launcher.stop(context.sessionID))
       }
       if (action === "open_scene") {

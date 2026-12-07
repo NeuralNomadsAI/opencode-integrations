@@ -197,10 +197,19 @@ export function createHostSession(options: HostSessionOptions) {
         )
       }
     }
-    const current = registry.authority()
-    if (!current) throw unverifiable()
     await options.attachMethod(context.sessionID)
-    return { authority: current, bound, label: attachedTo(context.sessionID)?.label }
+    const current = registry.authority()
+    const latest = current && !context.signal.aborted ? registry.binding(context.sessionID) : null
+    if (
+      !current ||
+      !latest ||
+      latest.offerID !== bound.offerID ||
+      latest.scriptHandle !== bound.scriptHandle ||
+      !registry.current(current)
+    ) {
+      throw unverifiable()
+    }
+    return { authority: current, bound: latest, label: attachedTo(context.sessionID)?.label }
   }
 
   const callHost = async (

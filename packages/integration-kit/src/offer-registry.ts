@@ -62,6 +62,7 @@ export type OfferRegistry = {
   attach(offerID: string, sessionID: string, takeover?: boolean): { outcome: AttachOutcome; replaced?: boolean }
   detach(sessionID: string): { outcome: "detached" | "none" }
   binding(sessionID: string): HostBinding | null
+  offerIDForKey(offerKey: string): string | null
   liveHellos(): LiveHello[]
   counts(): { offers: number; attachedSessions: number }
   sweep(): void
@@ -352,6 +353,13 @@ export function createOfferRegistry(options: OfferRegistryOptions): OfferRegistr
             methods: [...record.hello.capabilities.methods],
           }
         : null
+    },
+
+    offerIDForKey(offerKey) {
+      sweep()
+      if (!active() || typeof offerKey !== "string" || !offerKey) return null
+      const record = offers.get(offerKey)
+      return record && record.compatibility === "ok" ? record.offerID : null
     },
 
     liveHellos() {

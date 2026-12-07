@@ -169,10 +169,13 @@ export function createUsdLauncher(deps: {
     lastError.delete(sessionID)
 
     const offerKey = `usd-managed-${randomBytes(8).toString("hex")}`
-    const beforeOffers = new Set(registry.hosts().offers.map((offer) => offer.offerID))
     const args = ["--scene", scenePath, ...(createIfMissing ? ["--create-if-missing"] : [])]
 
     try {
+      if (signal?.aborted || (verifyOwnership && !(await verifyOwnership()))) {
+        throw new Error("Launch cancelled or conversation ownership changed.")
+      }
+
       const child = spawn(binary, args, {
         cwd: projectDir && existsSync(projectDir) ? projectDir : undefined,
         env: {
@@ -219,8 +222,8 @@ export function createUsdLauncher(deps: {
         }
 
         const check = () => {
-          const fresh = registry.hosts().offers.find((o) => !beforeOffers.has(o.offerID) && o.protocol === "ok")
-          if (fresh) finish(null, fresh.offerID)
+          const matched = registry.offerIDForKey(offerKey)
+          if (matched) finish(null, matched)
         }
         const onAbort = () => {
           killChild()
@@ -278,8 +281,12 @@ export function createUsdLauncher(deps: {
     }
   }
 
-  const stop = async (sessionID: string): Promise<{ ok: boolean }> => {
+  const stop = async (sessionID: string, expectedOfferID?: string): Promise<{ ok: boolean }> => {
     const bound = registry.binding(sessionID)
+    if (expectedOfferID && bound && bound.offerID !== expectedOfferID) {
+      return { ok: false }
+    }
+    const targetOfferID = bound?.offerID ?? expectedOfferID
     if (bound) {
       await requestHost(
         bound.endpoint,
@@ -287,11 +294,17 @@ export function createUsdLauncher(deps: {
         { script_handle: bound.scriptHandle },
         { timeoutMs: SHUTDOWN_RPC_TIMEOUT_MS },
       ).catch(() => {})
-      await forgetAttachment(sessionID).catch(() => {})
-      registry.detach(sessionID)
+      const stillBound = registry.binding(sessionID)
+      if (stillBound && stillBound.offerID === bound.offerID && stillBound.scriptHandle === bound.scriptHandle) {
+        await forgetAttachment(sessionID).catch(() => {})
+        const afterForget = registry.binding(sessionID)
+        if (afterForget && afterForget.offerID === bound.offerID && afterForget.scriptHandle === bound.scriptHandle) {
+          registry.detach(sessionID)
+        }
+      }
     }
     const entry = managed.get(sessionID)
-    if (entry) {
+    if (entry && (!targetOfferID || entry.offerID === targetOfferID)) {
       managed.delete(sessionID)
       if (entry.child.exitCode === null && !entry.child.killed) {
         setTimeout(() => {
