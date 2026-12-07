@@ -402,8 +402,9 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         const refused = await Promise.race([launch, Promise.resolve(null)])
         const status = launcher.statusFor(sessionID, projectDir)
         if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
+        // The conversation's own error (e.g. the first launch's real failure) comes before this call's refusal.
         return refused && !refused.ok
-          ? { status: "unavailable", ...status, error: refused.error }
+          ? { status: "unavailable", ...status, error: status.error ?? refused.error }
           : { status: "unavailable", ...status }
       }
       if (rec.kind === "cancel_launch") {
