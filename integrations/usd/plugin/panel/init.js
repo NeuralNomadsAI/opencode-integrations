@@ -79,7 +79,10 @@ async function sendInput(payload, wantRemoteState) {
     if (state?.instance_id && !req.expected_instance_id) {
       req.expected_instance_id = state.instance_id
     }
+    const targetSession = ctx?.sessionId
     const res = await codenomad.viewport.input(req)
+    // The conversation changed meanwhile: its panel refreshes when shown.
+    if (ctx?.sessionId !== targetSession) return
     if (res?.direct) {
       // Direct native binary stream pushes frames and state asynchronously with zero HTTP overhead.
       directActive = true
@@ -225,8 +228,10 @@ async function launchEngine(opts) {
 
 async function attachOffer(offerId) {
   if (!codenomad.viewport || !offerId) return
+  const targetSession = ctx?.sessionId
   try {
     await codenomad.viewport.input({ integration: INTEGRATION, kind: "attach_offer", offer_id: offerId })
+    if (ctx?.sessionId !== targetSession) return
     await connectState(inspectorOpen)
   } catch (_) {
     // Ignore transient attach error.

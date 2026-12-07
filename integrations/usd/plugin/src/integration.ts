@@ -322,6 +322,16 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         recordInstanceId(bound.offerID, out)
         return tagState(bound.offerID, out)
       }
+      // Other answers carry the same context (directly, or under `state` for frames): never forward its stream
+      // endpoint, which only the context above hands out after the version check.
+      if (out && typeof out === "object") {
+        const { direct_stream: _ds, direct_shm: _shm, ...rest } = out as Record<string, unknown>
+        if (rest.state && typeof rest.state === "object") {
+          const { direct_stream: _sds, direct_shm: _sshm, ...state } = rest.state as Record<string, unknown>
+          rest.state = state
+        }
+        return rest
+      }
       return out
     } catch {
       return { status: "unavailable" }

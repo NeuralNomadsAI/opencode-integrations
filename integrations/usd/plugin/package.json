@@ -64,7 +64,7 @@
       "range": "^0.1.0",
       "appVersions": ">=0.1.0",
       "payload": "host/usd/opencode_link-0.1.2.zip",
-      "sha256": "82ee5ba8829d86eb0b8d8ebd48f0c280781ab01cacc02093049be6210cd493ed"
+      "sha256": "9cdeeec5018f34617e55f4a98448105fc6b1f955aa1874d7432c775919ffe63d"
     }
   }
 }
