@@ -51,6 +51,8 @@ const MAX_TEXT = 100_000
 // A panel answer's whole budget, below CodeNomad's 19 s panel call timeout; a launch wait leaves time to read.
 const PANEL_BUDGET_MS = 15_000
 const LAUNCH_WAIT_MS = 10_000
+// Everything a state answer does, its last ownership check included, ends by then (below the 19 s timeout).
+const ANSWER_BY_MS = 18_000
 // Host answers carry its context (directly, or under `state` for frames): only the panel's version-checked state
 // read may hand out the stream endpoint.
 const withoutStream = (out: unknown): unknown => {
@@ -363,6 +365,9 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
       if (!sessionID) return { status: "unavailable" }
       const budget = panelBudget(context?.signal)
+      // The last check's deadline: the answer still arrives within CodeNomad's panel call timeout.
+      const answerBy = AbortSignal.timeout(ANSWER_BY_MS)
+      const lastCheck = context?.signal ? AbortSignal.any([context.signal, answerBy]) : answerBy
       // While this conversation's engine starts, wait for it (so the panel can keep asking without a timer) and
       // never auto-attach another host meanwhile.
       if (launcher.isStarting(sessionID) && (await verifyOwnership(sessionID, budget))) {
@@ -377,7 +382,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       // Taken with nothing awaited since the read decision: a launch ending during the check below still reports
       // `starting`, so the panel asks again instead of stopping on the launcher.
       const status = launcher.statusFor(sessionID, locationDir())
-      if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
+      if (!(await verifyOwnership(sessionID, lastCheck))) return { status: "unavailable" }
       // A host is attached (and was read) but did not answer: a failed read the panel retries, even during a launch.
       if (registry.binding(sessionID)) return { status: "unavailable" }
       return { status: "unavailable", ...status }
@@ -401,6 +406,8 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         })
         // Answered at once with the launch's status (starting or installing, its ID for Cancel), or the refusal
         // that is already settled; the panel then follows the launch through viewportState.
+        // A refusal names the launch it waited on (the one running when it was asked).
+        const waitedOn = launcher.launchID(sessionID)
         const refused = await Promise.race([launch, Promise.resolve(null)])
         if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
         // Taken after the last await: an install failing meanwhile is reported, not a stale `starting`.
@@ -408,7 +415,11 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         // The conversation's own error (e.g. the first launch's real failure) comes before this call's refusal, which
         // holds only while the launch it waited on still runs.
         return refused && !refused.ok
-          ? { status: "unavailable", ...status, error: status.error ?? (status.starting ? refused.error : null) }
+          ? {
+              status: "unavailable",
+              ...status,
+              error: status.error ?? (waitedOn && status.launch_id === waitedOn ? refused.error : null),
+            }
           : { status: "unavailable", ...status }
       }
       if (rec.kind === "cancel_launch") {

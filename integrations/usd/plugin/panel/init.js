@@ -365,8 +365,7 @@ async function stopEngine() {
     // Ignore transient disconnect while process exits.
   }
   if (visit !== targetVisit) return
-  state = null
-  directActive = false
+  // The host itself stays until a read says it is gone (a refused or unanswered Stop leaves it attached).
   settingsOpen = false
   inspectorOpen = false
   selectedPrim = null

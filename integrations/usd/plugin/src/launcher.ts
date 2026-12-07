@@ -582,6 +582,8 @@ export function createUsdLauncher(deps: {
   }
 
   const isStarting = (sessionID: string) => pending.has(sessionID)
+  // The ID of the conversation's launch in progress, if any.
+  const launchID = (sessionID: string) => launchIDs.get(sessionID) ?? null
 
   // The panel's Cancel: the launch it showed stops waiting (a shared install goes on for the others); a newer
   // launch of the conversation is left alone.
@@ -589,5 +591,5 @@ export function createUsdLauncher(deps: {
     if (launchIDs.get(sessionID) === launchID) cancels.get(sessionID)?.abort()
   }
 
-  return { statusFor, isReservedOffer, isStarting, start, waitForLaunch, cancel, stop, dispose }
+  return { statusFor, isReservedOffer, isStarting, launchID, start, waitForLaunch, cancel, stop, dispose }
 }
