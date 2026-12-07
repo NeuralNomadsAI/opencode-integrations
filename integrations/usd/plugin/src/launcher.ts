@@ -203,7 +203,20 @@ export function createUsdLauncher(deps: {
     const running = pending.get(input.sessionID)
     if (running) {
       // The same request joins it; another scene must wait for it rather than be reported as opened.
-      if (launchRequests.get(input.sessionID) === request) return running
+      // A joiner's own cancellation stops only its wait (the launch goes on for the one that started it).
+      if (launchRequests.get(input.sessionID) === request) {
+        const own = input.signal
+        if (!own) return running
+        if (own.aborted) return Promise.resolve({ ok: false, error: "Launch cancelled." })
+        return new Promise<LaunchResult>((done) => {
+          const onAbort = () => done({ ok: false, error: "Launch cancelled." })
+          own.addEventListener("abort", onAbort, { once: true })
+          void running.then((result) => {
+            own.removeEventListener("abort", onAbort)
+            done(result)
+          })
+        })
+      }
       // Kept as the conversation's error, so the panel still shows it while the first launch goes on; never over
       // that launch's own error.
       if (!lastError.has(input.sessionID)) lastError.set(input.sessionID, ALREADY_STARTING)

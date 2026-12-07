@@ -341,6 +341,7 @@ async function refresh(includeTree) {
 async function launchEngine(opts) {
   if (launching || !codenomad.viewport) return
   launching = true
+  let clicked = false
   launcher.error = null
   lostLaunch = null
   const targetVisit = visit
@@ -359,7 +360,7 @@ async function launchEngine(opts) {
     if (!res || typeof res !== "object" || !("installed" in res)) {
       // Handed to whichever read decides next (see connectState), shown unless the state explains where things stand;
       // a state read since the click already said (a launch it found, or a Cancel), so it is not re-armed.
-      if (seq === stateSeq) lostLaunch = failed || label("Failed to start USD RTX.", "Échec du démarrage.")
+      if (seq === stateSeq && !state) lostLaunch = failed || label("Failed to start USD RTX.", "Échec du démarrage.")
     }
     // The reply carries the launch's status (starting or installing, its ID) or a refusal: shown at once, unless a
     // state read since says newer. Then the state says where it stands, follows the launch, says when nothing answers.
@@ -369,9 +370,13 @@ async function launchEngine(opts) {
       directActive = false
       applyLauncher(res)
     }
+    // The click is answered: from here the launch (if any) shows as `starting`, a refusal as the idle launcher (a
+    // new click may start meanwhile).
+    launching = false
+    clicked = true
     await refresh(inspectorOpen)
   } finally {
-    if (visit === targetVisit) launching = false
+    if (!clicked && visit === targetVisit) launching = false
   }
 }
 
