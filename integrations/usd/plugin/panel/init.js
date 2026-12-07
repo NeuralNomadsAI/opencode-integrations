@@ -264,9 +264,11 @@ async function followLaunch(includeTree, targetVisit) {
     let failures = 0
     while (!state && visit === targetVisit && (launcher.starting || wasStarting) && failures < 3) {
       wasStarting = launcher.starting
-      const read = await readState(includeTree, true)
-      // Superseded: the newer read decides (and follows the launch again if it still runs).
-      if (read === null) break
+      const seq = stateSeq + 1 // connectState takes it synchronously
+      const read = await connectState(includeTree, true)
+      // Superseded, even after it answered (checked here, where this loop resumes and decides): the newer read
+      // decides (and follows the launch again if it still runs).
+      if (read === null || seq !== stateSeq) break
       failures = read === false ? failures + 1 : 0
     }
     if (failures >= 3 && visit === targetVisit && !state) unanswered()
@@ -284,15 +286,13 @@ async function followLaunch(includeTree, targetVisit) {
 function unanswered() {
   state = null
   directActive = false
-  launcher = Object.assign({}, launcher, {
-    starting: false,
-    installing: false,
-    error: label(
-      "USD RTX did not answer. Refresh to see where it stands.",
-      "USD RTX n'a pas répondu. Actualisez pour voir où il en est.",
-    ),
-  })
+  launcher = Object.assign({}, launcher, { starting: false, installing: false, error: UNANSWERED() })
 }
+const UNANSWERED = () =>
+  label(
+    "USD RTX did not answer. Refresh to see where it stands.",
+    "USD RTX n'a pas répondu. Actualisez pour voir où il en est.",
+  )
 
 // Stops this conversation's launch from waiting (an install shared with others goes on).
 async function cancelLaunch(launchId) {
@@ -307,19 +307,15 @@ async function cancelLaunch(launchId) {
   if (visit === targetVisit) await refresh(false)
 }
 
-// A state read as its caller sees it on resuming: superseded (null) if a newer read started even after it answered.
-async function readState(includeTree, inFollow) {
-  const seq = stateSeq + 1 // connectState takes it synchronously
-  const read = await connectState(includeTree, inFollow)
-  return seq !== stateSeq ? null : read
-}
-
 async function refresh(includeTree) {
   const targetVisit = visit
   // A few tries: coming back to a conversation mid-launch, one failed read must not hide the launch.
   let answered = false
   for (let i = 0; i < 3 && visit === targetVisit && answered === false; i++) {
-    answered = await readState(includeTree)
+    const seq = stateSeq + 1 // connectState takes it synchronously
+    answered = await connectState(includeTree)
+    // Superseded even after it answered (checked where this resumes and decides): the newer read decides.
+    if (seq !== stateSeq) answered = null
   }
   // Superseded (null): the newer read and its caller decide what is shown. A read that finds a launch follows it.
   if (answered === false && visit === targetVisit) unanswered()
@@ -332,24 +328,35 @@ async function launchEngine(opts) {
   const targetVisit = visit
   const seq = stateSeq
   try {
-    const res = await codenomad.viewport.input(Object.assign({ integration: INTEGRATION, kind: "launch" }, opts || {}))
+    let res = null
+    let failed = null
+    try {
+      res = await codenomad.viewport.input(Object.assign({ integration: INTEGRATION, kind: "launch" }, opts || {}))
+    } catch (err) {
+      failed = String(err?.message || err || "")
+    }
     if (visit !== targetVisit) return
+    // No reply (rejected, or resolved empty): the launch may still have been accepted, the state says.
+    if (!res || typeof res !== "object") failed = failed || label("Failed to start USD RTX.", "Échec du démarrage.")
     // The reply carries the launch's status (starting or installing, its ID) or a refusal: shown at once, unless a
     // state read since says newer. Then the state says where it stands, follows the launch, says when nothing answers.
     // A host confirmed meanwhile (even by a read asked before the click) stays shown.
-    if (!state && seq === stateSeq && res && typeof res === "object" && "installed" in res) {
+    else if (!state && seq === stateSeq && "installed" in res) {
       state = null
       directActive = false
       applyLauncher(res)
     }
     await refresh(inspectorOpen)
-  } catch (err) {
-    if (visit !== targetVisit) return
-    // The reply was lost, but the launch may have been accepted: the state says (and follows it); the error is
-    // shown unless the state explains where it stands.
-    const failed = String(err?.message || err || label("Failed to start USD RTX.", "Échec du démarrage."))
-    await refresh(inspectorOpen)
-    if (visit === targetVisit && !state && !launcher.starting && !launcher.error) launcher.error = failed
+    // A lost reply's failure is said unless the state explains where things stand (a launch, a host, its own error).
+    if (
+      failed &&
+      visit === targetVisit &&
+      !state &&
+      !launcher.starting &&
+      (!launcher.error || launcher.error === UNANSWERED())
+    ) {
+      launcher.error = failed
+    }
   } finally {
     if (visit === targetVisit) launching = false
   }
