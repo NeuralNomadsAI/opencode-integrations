@@ -251,29 +251,39 @@ it("installs usd-previs binary and NVIDIA runtime atomically and reports inspect
   }
 })
 
-it("auto-attaches the only free host when opening the panel, lists multiple offers, and stops via shutdown RPC", async () => {
+it("auto-attaches the only free host when opening the panel, never auto-attaches on commands, lists multiple offers, and stops via shutdown RPC", async () => {
   const project = mkdtempSync(join(tmpdir(), "usd-scenes-test-"))
   let shutdownCalled = false
-  const makeHost = (doc: string) =>
+  let host1Inputs = 0
+  let host2Inputs = 0
+  const makeHost = (doc: string, onInput?: () => void) =>
     startFakeHost({
       hostVersion: readPackage().version,
       appVersion: readPackage().version,
       capabilities: {
-        methods: ["hello", "context", "shutdown"],
+        methods: ["hello", "context", "viewport_input", "shutdown"],
         operations: [],
         undo: "transactional",
         background: false,
       },
       methods: {
         context: () => ({ document: doc, revision: 1, camera_mode: "agent" }),
+        viewport_input: () => {
+          onInput?.()
+          return { camera_mode: "user", revision: 1 }
+        },
         shutdown: () => {
           shutdownCalled = true
           return { status: "stopping" }
         },
       },
     })
-  const host = await makeHost("hero.usda")
-  const host2 = await makeHost("alt.usda")
+  const host = await makeHost("hero.usda", () => {
+    host1Inputs += 1
+  })
+  const host2 = await makeHost("alt.usda", () => {
+    host2Inputs += 1
+  })
   const plugin = await loadPlugin()
   try {
     mkdirSync(join(project, "scenes"), { recursive: true })
@@ -304,13 +314,22 @@ it("auto-attaches the only free host when opening the panel, lists multiple offe
     assert.equal(stopped.status, "unavailable")
     assert.equal(shutdownCalled, true)
 
-    // Multiple free offers: panel stays idle and lists both so the user chooses explicitly via attach_offer.
+    // Commands on an unbound session must never silently auto-attach a free offer.
+    const unboundCmd = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_other",
+      kind: "undo",
+    })) as { status: string }
+    assert.equal(unboundCmd.status, "unavailable")
+    assert.equal(host1Inputs, 0)
+    assert.equal(host2Inputs, 0)
+
+    // Multiple free offers (host is still registered after stop detached ses_test): panel stays idle and lists both.
     assert.deepEqual(
       await plugin.rpc(
         "advertise",
         announcement(host.endpoint, host.scriptHandle, { label: "hero.usda", offer_key: "usd-1" }),
       ),
-      { outcome: "accepted" },
+      { outcome: "renewed" },
     )
     assert.deepEqual(
       await plugin.rpc(
@@ -335,6 +354,14 @@ it("auto-attaches the only free host when opening the panel, lists multiple offe
       offer_id: altOffer.offerID,
     })) as { document: string }
     assert.equal(attached.document, "alt.usda")
+
+    // Bound session receives viewport_input normally.
+    const boundCmd = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_other",
+      kind: "undo",
+    })) as { camera_mode: string }
+    assert.equal(boundCmd.camera_mode, "user")
+    assert.equal(host2Inputs, 1)
   } finally {
     await plugin.cleanup()
     await host.close()

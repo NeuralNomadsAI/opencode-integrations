@@ -196,7 +196,39 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
   })
   const { callHost, maintain } = hostSession
 
-  const callViewport = async (
+  const viewportSignal = (signal?: AbortSignal) => {
+    const timeout = AbortSignal.timeout(15_000)
+    return signal ? AbortSignal.any([signal, timeout]) : timeout
+  }
+
+  const verifyOwnership = async (sessionID: string, signal?: AbortSignal) => {
+    const authority = await bindings.snapshot(sessionID, signal)
+    return Boolean(authority && !signal?.aborted && registry.current(authority))
+  }
+
+  // Read-only state discovery: goes through hostSession.callHost so opening the panel restores a saved
+  // attachment or auto-attaches the sole free compatible host (same as a first tool call).
+  const readViewportState = async (input: unknown, signal?: AbortSignal): Promise<unknown> => {
+    const payload = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>
+    const { sessionID, integration: _int, script_handle: _sh, ...params } = payload
+    if (typeof sessionID !== "string" || !sessionID) return { status: "unavailable" }
+    const context = {
+      sessionID,
+      agent: "panel",
+      messageID: "panel",
+      id: "panel",
+      signal: viewportSignal(signal),
+    }
+    try {
+      return await callHost(context as unknown as ToolContext, "context", { session_id: sessionID, ...params }, 10_000)
+    } catch {
+      return { status: "unavailable" }
+    }
+  }
+
+  // Frames and commands act only on an already-bound verified host: never silently auto-attach another host
+  // if the previously viewed one disappeared.
+  const callBoundViewport = async (
     method: "context" | "viewport_frame" | "viewport_input" | "viewport_settings" | "focus" | "open_scene",
     input: unknown,
     signal?: AbortSignal,
@@ -204,17 +236,16 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     const payload = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>
     const { sessionID, integration: _int, script_handle: _sh, ...params } = payload
     if (typeof sessionID !== "string" || !sessionID) return { status: "unavailable" }
-    // Through the tools' path, so opening the panel attaches the only free host (or restores its saved attachment).
-    const timeout = AbortSignal.timeout(15_000)
-    const context = {
-      sessionID,
-      agent: "panel",
-      messageID: "panel",
-      id: "panel",
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    }
+    const callSignal = viewportSignal(signal)
     try {
-      return await callHost(context as unknown as ToolContext, method, { session_id: sessionID, ...params }, 10_000)
+      const { authority, bound } = await bindings.binding(sessionID, callSignal)
+      if (callSignal.aborted || !registry.current(authority)) return { status: "unavailable" }
+      return await requestHost(
+        bound.endpoint,
+        method,
+        { ...params, session_id: sessionID, script_handle: bound.scriptHandle },
+        { signal: callSignal, timeoutMs: 10_000 },
+      )
     } catch {
       return { status: "unavailable" }
     }
@@ -239,7 +270,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
       const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
       if (sessionID) {
-        const live = (await callViewport("context", input, context?.signal)) as { status?: unknown } | null
+        const live = (await readViewportState(input, context?.signal)) as { status?: unknown } | null
         if (live && live.status !== "unavailable") return live
       }
       const projectDir = await resolveSessionDir(sessionID)
@@ -248,20 +279,21 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         ...launcher.statusFor(sessionID, projectDir),
       }
     },
-    viewportFrame: (input, context) => callViewport("viewport_frame", input, context?.signal),
+    viewportFrame: (input, context) => callBoundViewport("viewport_frame", input, context?.signal),
     viewportInput: async (input, context) => {
       const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
       const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
       if (rec.kind === "launch") {
         if (!sessionID) return { status: "error", error: "Missing sessionID." }
-        const authority = await bindings.snapshot(sessionID, context?.signal)
-        if (!authority || !registry.current(authority)) return { status: "unavailable" }
+        if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
         const projectDir = await resolveSessionDir(sessionID)
         const launched = await launcher.start({
           sessionID,
           scenePath: typeof rec.scene === "string" ? rec.scene : undefined,
           createNew: rec.new_scene === true,
           projectDir,
+          signal: context?.signal,
+          verifyOwnership: () => verifyOwnership(sessionID, context?.signal),
         })
         if (!launched.ok) {
           return {
@@ -270,16 +302,19 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
             error: launched.error,
           }
         }
-        return callViewport("context", { sessionID }, context?.signal)
+        return callBoundViewport("context", { sessionID }, context?.signal)
       }
       if (rec.kind === "attach_offer") {
         const offerID = typeof rec.offer_id === "string" ? rec.offer_id : ""
         if (!sessionID || !offerID) return { status: "unavailable" }
         const authority = await bindings.snapshot(sessionID, context?.signal)
-        const attached = authority && registry.current(authority) ? registry.attach(offerID, sessionID, true) : null
+        const attached =
+          authority && !context?.signal?.aborted && registry.current(authority)
+            ? registry.attach(offerID, sessionID, true)
+            : null
         if (attached?.outcome === "attached") {
           await attachments.remember(sessionID)
-          return callViewport("context", { sessionID }, context?.signal)
+          return callBoundViewport("context", { sessionID }, context?.signal)
         }
         const projectDir = await resolveSessionDir(sessionID)
         return {
@@ -288,7 +323,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         }
       }
       if (rec.kind === "stop") {
-        if (sessionID && (await bindings.snapshot(sessionID, context?.signal))) await launcher.stop(sessionID)
+        if (sessionID && (await verifyOwnership(sessionID, context?.signal))) await launcher.stop(sessionID)
         const projectDir = await resolveSessionDir(sessionID)
         return {
           status: "unavailable",
@@ -297,17 +332,17 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       }
       if (rec.kind === "open_scene") {
         const { kind: _k, ...rest } = rec
-        return callViewport("open_scene", rest, context?.signal)
+        return callBoundViewport("open_scene", rest, context?.signal)
       }
       if (rec.kind === "settings") {
         const { kind: _k, ...rest } = rec
-        return callViewport("viewport_settings", rest, context?.signal)
+        return callBoundViewport("viewport_settings", rest, context?.signal)
       }
       if (rec.kind === "focus") {
         const { kind: _k, ...rest } = rec
-        return callViewport("focus", rest, context?.signal)
+        return callBoundViewport("focus", rest, context?.signal)
       }
-      return callViewport("viewport_input", input, context?.signal)
+      return callBoundViewport("viewport_input", input, context?.signal)
     },
     panelBundle: async () => readPanelBundle(),
   }
@@ -400,6 +435,8 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
           scenePath: typeof args.path === "string" ? args.path : undefined,
           createNew: args.create_new === true,
           projectDir,
+          signal: context.signal,
+          verifyOwnership: () => verifyOwnership(context.sessionID, context.signal),
         })
         if (!launched.ok) throw new Error(launched.error)
         return json(launched)

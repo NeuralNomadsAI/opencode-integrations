@@ -113,8 +113,13 @@ export function createUsdLauncher(deps: {
     scenePath?: string
     createNew?: boolean
     projectDir?: string
+    signal?: AbortSignal
+    verifyOwnership?: () => Promise<boolean>
   }): Promise<LaunchResult> => {
-    const { sessionID, projectDir } = input
+    const { sessionID, projectDir, signal, verifyOwnership } = input
+    if (signal?.aborted) {
+      return { ok: false, error: "Launch cancelled." }
+    }
     if (starting.has(sessionID)) {
       return { ok: false, error: "USD RTX is already starting." }
     }
@@ -190,6 +195,15 @@ export function createUsdLauncher(deps: {
       const entry: ManagedProcess = { child, offerKey, scenePath }
       managed.set(sessionID, entry)
 
+      const killChild = () => {
+        try {
+          child.kill()
+        } catch {
+          // Ignore cleanup failure.
+        }
+        if (managed.get(sessionID)?.child === child) managed.delete(sessionID)
+      }
+
       const offerID = await new Promise<string>((resolveOffer, rejectOffer) => {
         let settled = false
         const finish = (err: Error | null, id?: string) => {
@@ -199,6 +213,7 @@ export function createUsdLauncher(deps: {
           unsubscribe()
           child.off("exit", onExit)
           child.off("error", onError)
+          signal?.removeEventListener("abort", onAbort)
           if (err) rejectOffer(err)
           else resolveOffer(id as string)
         }
@@ -207,27 +222,31 @@ export function createUsdLauncher(deps: {
           const fresh = registry.hosts().offers.find((o) => !beforeOffers.has(o.offerID) && o.protocol === "ok")
           if (fresh) finish(null, fresh.offerID)
         }
+        const onAbort = () => {
+          killChild()
+          finish(new Error("Launch cancelled."))
+        }
         const onExit = (code: number | null) => {
-          managed.delete(sessionID)
+          if (managed.get(sessionID)?.child === child) managed.delete(sessionID)
           const detail = stderrTail.trim().split(/\r?\n/).at(-1) || `usd-previs exited (${code ?? "signal"})`
           finish(new Error(detail))
         }
         const onError = (err: Error) => {
-          managed.delete(sessionID)
+          if (managed.get(sessionID)?.child === child) managed.delete(sessionID)
           finish(err)
         }
 
         const unsubscribe = registry.onChange(() => check())
         const timer = setTimeout(() => {
-          try {
-            child.kill()
-          } catch {
-            // Ignore cleanup failure.
-          }
-          managed.delete(sessionID)
+          killChild()
           finish(new Error("Timed out waiting for usd-previs to initialize RTX."))
         }, STARTUP_TIMEOUT_MS)
 
+        if (signal?.aborted) {
+          onAbort()
+          return
+        }
+        signal?.addEventListener("abort", onAbort, { once: true })
         child.on("exit", onExit)
         child.on("error", onError)
         check()
@@ -238,8 +257,14 @@ export function createUsdLauncher(deps: {
         if (managed.get(sessionID)?.child === child) managed.delete(sessionID)
       })
 
+      if (signal?.aborted || (verifyOwnership && !(await verifyOwnership()))) {
+        killChild()
+        throw new Error("Launch cancelled or conversation ownership changed.")
+      }
+
       const attached = registry.attach(offerID, sessionID, true)
       if (attached.outcome !== "attached") {
+        killChild()
         throw new Error(`Failed to attach usd-previs (${attached.outcome}).`)
       }
       await rememberAttachment(sessionID)

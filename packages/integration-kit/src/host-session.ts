@@ -219,6 +219,8 @@ export function createHostSession(options: HostSessionOptions) {
       throw new Error(`The attached ${appName}'s ${texts.part} has no ${method} method: ${texts.installHint}.`)
     }
     await remember(context, held)
+    if (context.signal.aborted || !registry.current(held.authority))
+      throw new Error("Application attachment is unverifiable.")
     // A crash ends the wait at once: on Windows a crashed application may stay open behind its crash window, its
     // connection with it, so the call would wait its whole timeout. Its crash report is watched meanwhile.
     const host = wsl() ? undefined : reached.get(context.sessionID)
