@@ -197,6 +197,8 @@ export function createUsdLauncher(deps: {
     installAllowed?: boolean
   }
 
+  // Counted so Stop can tell an error it found from one a newer launch reported (possibly with the same text).
+  let launchesStarted = 0
   // A second launch for the same conversation joins the one in flight.
   const start = (input: LaunchInput): Promise<LaunchResult> => {
     const request = `${input.createNew === true}|${input.scenePath?.trim() ?? ""}`
@@ -223,6 +225,7 @@ export function createUsdLauncher(deps: {
       return Promise.resolve({ ok: false, error: ALREADY_STARTING })
     }
     launchRequests.set(input.sessionID, request)
+    launchesStarted += 1
     // Stop cancels this launch, wherever it stands; the panel's Cancel names it by its ID.
     const cancel = new AbortController()
     cancels.set(input.sessionID, cancel)
@@ -523,6 +526,7 @@ export function createUsdLauncher(deps: {
     cancelLaunch = false,
   ): Promise<{ ok: boolean }> => {
     const errorAtStop = lastError.get(sessionID)
+    const launchesAtStop = launchesStarted
     const bound = registry.binding(sessionID)
     if (expectedOfferID && bound && bound.offerID !== expectedOfferID) {
       return { ok: false }
@@ -576,7 +580,9 @@ export function createUsdLauncher(deps: {
       }
     }
     // Stop clears only the error it found, never one a launch running or ending meanwhile reported.
-    if (!pending.has(sessionID) && lastError.get(sessionID) === errorAtStop) lastError.delete(sessionID)
+    if (!pending.has(sessionID) && launchesStarted === launchesAtStop && lastError.get(sessionID) === errorAtStop) {
+      lastError.delete(sessionID)
+    }
     return { ok: true }
   }
 
