@@ -120,6 +120,7 @@ export function createUsdLauncher(deps: {
   const managed = new Map<string, ManagedProcess>()
   const pending = new Map<string, Promise<LaunchResult>>()
   const cancels = new Map<string, AbortController>()
+  const launchRequests = new Map<string, string>()
   const lastError = new Map<string, string>()
   const launchingKeys = sharedLaunchingKeys()
   const stoppingOffers = sharedStoppingOffers()
@@ -170,8 +171,15 @@ export function createUsdLauncher(deps: {
 
   // A second launch for the same conversation joins the one in flight.
   const start = (input: LaunchInput): Promise<LaunchResult> => {
+    const request = `${input.createNew === true}|${input.scenePath?.trim() ?? ""}`
     const running = pending.get(input.sessionID)
-    if (running) return running
+    if (running) {
+      // The same request joins it; another scene must wait for it rather than be reported as opened.
+      return launchRequests.get(input.sessionID) === request
+        ? running
+        : Promise.resolve({ ok: false, error: "USD RTX is already starting another scene." })
+    }
+    launchRequests.set(input.sessionID, request)
     // Stop cancels this launch, wherever it stands.
     const cancel = new AbortController()
     cancels.set(input.sessionID, cancel)
@@ -179,6 +187,7 @@ export function createUsdLauncher(deps: {
     const launch = launchOnce({ ...input, signal }).finally(() => {
       pending.delete(input.sessionID)
       cancels.delete(input.sessionID)
+      launchRequests.delete(input.sessionID)
     })
     pending.set(input.sessionID, launch)
     return launch
@@ -372,8 +381,9 @@ export function createUsdLauncher(deps: {
         killChild()
         throw new Error("Launch cancelled or conversation ownership changed.")
       }
+      // Another host attached meanwhile wins; the previous one merely stopping or detaching does not.
       const now = registry.binding(sessionID)
-      if (now?.offerID !== before?.offerID || now?.scriptHandle !== before?.scriptHandle) {
+      if (now && (now.offerID !== before?.offerID || now.scriptHandle !== before?.scriptHandle)) {
         killChild()
         throw new Error("Another USD RTX host was attached while this one was starting.")
       }

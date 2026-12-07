@@ -224,18 +224,20 @@ export function createHostSession(options: HostSessionOptions) {
       }
     }
     await raceAbort(options.attachMethod(context.sessionID), context.signal)
-    const current = registry.authority()
-    const latest = current && !context.signal.aborted ? registry.binding(context.sessionID) : null
+    // Ownership again after every wait above (the conversation may have moved meanwhile), then the exact binding
+    // with nothing awaited in between.
+    const owner = await ownership(context.sessionID, context.signal)
+    const latest = owner && !context.signal.aborted ? registry.binding(context.sessionID) : null
     if (
-      !current ||
+      !owner ||
       !latest ||
       latest.offerID !== bound.offerID ||
       latest.scriptHandle !== bound.scriptHandle ||
-      !registry.current(current)
+      !registry.current(owner)
     ) {
       throw unverifiable()
     }
-    return { authority: current, bound: latest, label: attachedTo(context.sessionID)?.label }
+    return { authority: owner, bound: latest, label: attachedTo(context.sessionID)?.label }
   }
 
   const callHost = async (

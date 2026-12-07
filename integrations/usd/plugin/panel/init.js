@@ -17,6 +17,7 @@ let selectedPrim = null
 let stateSeq = 0
 // Bumped on each conversation switch: a reply from an earlier visit (even of the same conversation) is ignored.
 let visit = 0
+let earlyPush = null
 let dragging = false
 let dragMode = "orbit"
 
@@ -46,6 +47,12 @@ async function connectState(includeTree) {
       state = next
       launcher.error = null
       directActive = !!(next.direct_stream || next.direct_shm)
+      // The stream may have pushed a newer state of this host before this reply was handled.
+      const pushed = earlyPush?.visit === visit ? earlyPush.state : null
+      earlyPush = null
+      if (pushed?.instance_id && pushed.instance_id === next.instance_id && pushed.revision > next.revision) {
+        state = Object.assign({ offer_id: next.offer_id }, pushed)
+      }
       if (Array.isArray(next.tree)) {
         tree = next.tree
       }
@@ -188,8 +195,13 @@ if (codenomad.viewport?.changed) {
     if (ev?.state && typeof ev.state === "object") {
       // Pushed states only refresh a host this conversation's verified state already names: a late event from a
       // previous host never restores its controls.
-      if (!state || !ev.state.instance_id || ev.state.instance_id !== state.instance_id) {
-        if (state) void connectState(inspectorOpen)
+      if (!state) {
+        // Kept until the verified state arrives, which decides whether it belongs to the same host.
+        earlyPush = { visit, state: ev.state }
+        return
+      }
+      if (!ev.state.instance_id || ev.state.instance_id !== state.instance_id) {
+        void connectState(inspectorOpen)
         return
       }
       const prevRev = state.revision
