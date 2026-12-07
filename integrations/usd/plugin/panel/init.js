@@ -66,7 +66,8 @@ async function connectState(includeTree, inFollow) {
         tree = next.tree
       }
       if (!directActive) {
-        await fetchFrame(next)
+        // A missing picture is not a failed state read: the host answered.
+        await Promise.resolve(fetchFrame(next)).catch(() => {})
       }
     } else {
       state = null
@@ -263,7 +264,7 @@ async function followLaunch(includeTree, targetVisit) {
     let failures = 0
     while (!state && visit === targetVisit && (launcher.starting || wasStarting) && failures < 3) {
       wasStarting = launcher.starting
-      const read = await connectState(includeTree, true)
+      const read = await readState(includeTree, true)
       // Superseded: the newer read decides (and follows the launch again if it still runs).
       if (read === null) break
       failures = read === false ? failures + 1 : 0
@@ -306,12 +307,19 @@ async function cancelLaunch(launchId) {
   if (visit === targetVisit) await refresh(false)
 }
 
+// A state read as its caller sees it on resuming: superseded (null) if a newer read started even after it answered.
+async function readState(includeTree, inFollow) {
+  const seq = stateSeq + 1 // connectState takes it synchronously
+  const read = await connectState(includeTree, inFollow)
+  return seq !== stateSeq ? null : read
+}
+
 async function refresh(includeTree) {
   const targetVisit = visit
   // A few tries: coming back to a conversation mid-launch, one failed read must not hide the launch.
   let answered = false
   for (let i = 0; i < 3 && visit === targetVisit && answered === false; i++) {
-    answered = await connectState(includeTree)
+    answered = await readState(includeTree)
   }
   // Superseded (null): the newer read and its caller decide what is shown. A read that finds a launch follows it.
   if (answered === false && visit === targetVisit) unanswered()
@@ -336,9 +344,12 @@ async function launchEngine(opts) {
     }
     await refresh(inspectorOpen)
   } catch (err) {
-    if (visit === targetVisit) {
-      launcher.error = String(err?.message || err || label("Failed to start USD RTX.", "Échec du démarrage."))
-    }
+    if (visit !== targetVisit) return
+    // The reply was lost, but the launch may have been accepted: the state says (and follows it); the error is
+    // shown unless the state explains where it stands.
+    const failed = String(err?.message || err || label("Failed to start USD RTX.", "Échec du démarrage."))
+    await refresh(inspectorOpen)
+    if (visit === targetVisit && !state && !launcher.starting && !launcher.error) launcher.error = failed
   } finally {
     if (visit === targetVisit) launching = false
   }
