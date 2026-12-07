@@ -250,31 +250,40 @@ export function createUsdLauncher(deps: {
         ? explicit
         : resolve(projectDir || process.cwd(), explicit)
       : ""
-    // One stat, never throwing: a file removed meanwhile reads as missing.
-    const found = explicitPath ? statSync(explicitPath, { throwIfNoEntry: false }) : undefined
+    // One stat: a file removed meanwhile reads as missing, an unreadable or malformed path as a problem.
+    let found: ReturnType<typeof statSync> | undefined
+    let unreadable = false
+    try {
+      found = explicitPath ? statSync(explicitPath, { throwIfNoEntry: false }) : undefined
+    } catch {
+      unreadable = true
+    }
     const sceneProblem = !explicitPath
       ? null
       : !USD_EXTENSIONS.has(extname(explicitPath).toLowerCase())
         ? "Scene path must end with .usd, .usda, .usdc or .usdz."
-        : found && !found.isFile()
-          ? "Selected USD scene is not a file."
-          : !found && !input.createNew
-            ? "Selected USD scene file does not exist."
-            : null
+        : unreadable
+          ? "Selected USD scene path cannot be read."
+          : found && !found.isFile()
+            ? "Selected USD scene is not a file."
+            : !found && !input.createNew
+              ? "Selected USD scene file does not exist."
+              : null
     if (sceneProblem) {
       lastError.set(sessionID, sceneProblem)
       return { ok: false, error: sceneProblem }
     }
 
     const runtimeDir = defaultRuntimeDir(env)
-    const running = installInFlight()
-    if (running || !resolveUsdPrevisBinary(env) || !hasValidRuntime(runtimeDir)) {
-      // A caller that was not allowed to install (the agent without its install permission) gets no install.
-      if (input.installAllowed === false) {
-        const msg = "The USD RTX engine is not installed: installing it needs the install permission."
-        lastError.set(sessionID, msg)
-        return { ok: false, error: msg }
-      }
+    const missing = !resolveUsdPrevisBinary(env) || !hasValidRuntime(runtimeDir)
+    // A caller that was not allowed to install (the agent without its install permission) gets no install: a
+    // missing engine is refused, an installed one launches without joining an install in flight.
+    if (missing && input.installAllowed === false) {
+      const msg = "The USD RTX engine is not installed: installing it needs the install permission."
+      lastError.set(sessionID, msg)
+      return { ok: false, error: msg }
+    }
+    if (missing || (installInFlight() && input.installAllowed !== false)) {
       // First launch: the engine and its NVIDIA runtime install themselves (one install for the whole daemon,
       // joined while it runs, even once its files start to appear). Stopping only stops this launch's wait.
       waitingInstall.add(sessionID)

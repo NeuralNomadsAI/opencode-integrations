@@ -677,6 +677,8 @@ module.exports = {
       discoveredSession = ctx?.sessionId
       void refresh(inspectorOpen)
     }
+    // No confirmed host: the launcher itself, not a viewport that may still hold a previous host's last picture.
+    if (!state) return renderLauncher()
     const wide = !!(ctx && (ctx.wide || ctx.layout === "floating"))
     const aspect =
       state?.settings?.width && state?.settings?.height ? state.settings.width / state.settings.height : 16 / 9
@@ -689,11 +691,11 @@ module.exports = {
         onZoom: handleZoom,
         onPress: handlePick,
       },
-      [renderLauncher()],
+      [],
     )
 
     const sidebars = compact([renderSettingsPanel(state), renderInspector()])
-    const main = ui.col({ grow: 1, gap: 4 }, compact([viewport, state ? renderToolbar(state, wide) : null]))
+    const main = ui.col({ grow: 1, gap: 4 }, [viewport, renderToolbar(state, wide)])
     if (!sidebars.length) return main
     const drawer = ui.col({ gap: 6 }, sidebars)
     return wide ? ui.row({ gap: 8 }, [main, drawer]) : ui.col({ gap: 4 }, [main, drawer])
