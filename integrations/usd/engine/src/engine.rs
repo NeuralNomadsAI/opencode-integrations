@@ -367,7 +367,7 @@ impl EngineWorker {
                             if user_driven {
                                 state.camera_mode = CameraControlMode::User;
                             }
-                            state.apply_camera(cam)?;
+                            state.apply_camera(state.user_lens(cam, user_driven))?;
                         }
                         state.render(steps)
                     })();
@@ -403,6 +403,7 @@ impl EngineWorker {
                     if user_driven {
                         state.camera_mode = CameraControlMode::User;
                     }
+                    let camera = state.user_lens(camera, user_driven);
                     let res = state.apply_camera(camera).map(|()| state.snapshot());
                     let _ = reply.send(res);
                 }
@@ -1007,6 +1008,15 @@ impl WorkerState {
                 previs_set_selection(self.ptr, std::ptr::null(), err.as_mut_ptr(), err.len())
             };
         }
+    }
+
+    /// User gestures move the camera, never the lens: keep the current focal length (a setting another client
+    /// may just have changed) over the gesture's cached copy.
+    fn user_lens(&self, mut camera: OrbitCamera, user_driven: bool) -> OrbitCamera {
+        if user_driven {
+            camera.focal_length_mm = self.camera.focal_length_mm;
+        }
+        camera
     }
 
     fn apply_camera(&mut self, camera: OrbitCamera) -> Result<()> {

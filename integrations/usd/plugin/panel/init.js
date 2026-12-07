@@ -207,8 +207,11 @@ function updateSettings(patch) {
 }
 
 // RTX can outlast one call: each state call waits for this conversation's launch, so this loop paces itself.
+// Reads once more after the launch ends, in case its first read did not answer in time.
 async function followLaunch(includeTree, targetVisit) {
-  for (let i = 0; i < 6 && launcher.starting && !state && visit === targetVisit; i++) {
+  let wasStarting = launcher.starting
+  for (let i = 0; i < 8 && !state && visit === targetVisit && (launcher.starting || wasStarting); i++) {
+    wasStarting = launcher.starting
     await connectState(includeTree)
   }
 }

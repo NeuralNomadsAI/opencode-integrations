@@ -404,8 +404,9 @@ export function createUsdLauncher(deps: {
     if (expectedOfferID && bound && bound.offerID !== expectedOfferID) {
       return { ok: false }
     }
-    // A stop aimed at a named host that is gone no longer concerns this conversation's new launch.
-    if (!expectedOfferID || bound) cancels.get(sessionID)?.abort()
+    // Only an untargeted stop (the agent's) cancels a launch in flight: a stop aimed at the shown host leaves
+    // the conversation's next engine alone.
+    if (!expectedOfferID) cancels.get(sessionID)?.abort()
     const targetOfferID = bound?.offerID ?? expectedOfferID
     if (bound) {
       // Keep the stopping host out of auto-attach and the offer list until its offer is withdrawn.
