@@ -71,15 +71,25 @@ export function listProjectScenes(projectDir: string | undefined): SceneOption[]
   return found
 }
 
+// New scene files being created by launches in this daemon, so two launches never pick the same one.
+const CREATING_SCENES_SYMBOL = Symbol.for("neuralnomads.usd.creatingScenes")
+
+function creatingScenes(): Set<string> {
+  const store = globalThis as unknown as Record<symbol, Set<string> | undefined>
+  store[CREATING_SCENES_SYMBOL] ??= new Set<string>()
+  return store[CREATING_SCENES_SYMBOL]
+}
+
 function chooseNewScenePath(projectDir: string | undefined, env: NodeJS.ProcessEnv): string {
   const baseDir = projectDir && existsSync(projectDir) ? projectDir : join(defaultDataDir(env), "scenes")
+  const free = (path: string) => !existsSync(path) && !creatingScenes().has(path)
   const first = join(baseDir, "scene.usda")
-  if (!existsSync(first)) return first
+  if (free(first)) return first
   for (let i = 2; i <= 99; i++) {
     const candidate = join(baseDir, `scene-${i}.usda`)
-    if (!existsSync(candidate)) return candidate
+    if (free(candidate)) return candidate
   }
-  return join(baseDir, `scene-${Date.now()}.usda`)
+  return join(baseDir, `scene-${Date.now()}-${randomBytes(3).toString("hex")}.usda`)
 }
 
 const LAUNCHING_KEYS_SYMBOL = Symbol.for("neuralnomads.usd.launchingKeys")
@@ -246,6 +256,8 @@ export function createUsdLauncher(deps: {
 
     const offerKey = `usd-managed-${randomBytes(8).toString("hex")}`
     launchingKeys.add(offerKey)
+    const creating = createIfMissing ? scenePath : undefined
+    if (creating) creatingScenes().add(creating)
     const args = ["--scene", scenePath, ...(createIfMissing ? ["--create-if-missing"] : [])]
 
     try {
@@ -379,6 +391,7 @@ export function createUsdLauncher(deps: {
       return { ok: false, error: msg }
     } finally {
       launchingKeys.delete(offerKey)
+      if (creating) creatingScenes().delete(creating)
     }
   }
 
@@ -391,7 +404,8 @@ export function createUsdLauncher(deps: {
     if (expectedOfferID && bound && bound.offerID !== expectedOfferID) {
       return { ok: false }
     }
-    cancels.get(sessionID)?.abort()
+    // A stop aimed at a named host that is gone no longer concerns this conversation's new launch.
+    if (!expectedOfferID || bound) cancels.get(sessionID)?.abort()
     const targetOfferID = bound?.offerID ?? expectedOfferID
     if (bound) {
       // Keep the stopping host out of auto-attach and the offer list until its offer is withdrawn.

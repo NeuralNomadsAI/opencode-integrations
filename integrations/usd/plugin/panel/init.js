@@ -15,6 +15,8 @@ let settingsOpen = false
 let inspectorOpen = false
 let selectedPrim = null
 let stateSeq = 0
+// Bumped on each conversation switch: a reply from an earlier visit (even of the same conversation) is ignored.
+let visit = 0
 let dragging = false
 let dragMode = "orbit"
 
@@ -33,13 +35,13 @@ function label(en, fr) {
 async function connectState(includeTree) {
   if (!codenomad.viewport) return
   const seq = ++stateSeq
-  const targetSession = ctx?.sessionId
+  const targetVisit = visit
   try {
     const next = await codenomad.viewport.state({
       integration: INTEGRATION,
       include_tree: !!includeTree,
     })
-    if (seq !== stateSeq || ctx?.sessionId !== targetSession) return
+    if (seq !== stateSeq || visit !== targetVisit) return
     if (next && next.status !== "unavailable") {
       state = next
       launcher.error = null
@@ -79,11 +81,11 @@ async function sendInput(payload, wantRemoteState) {
     if (state?.instance_id && !req.expected_instance_id) {
       req.expected_instance_id = state.instance_id
     }
-    const targetSession = ctx?.sessionId
+    const targetVisit = visit
     const sentTo = state
     const res = await codenomad.viewport.input(req)
     // The conversation changed meanwhile: its panel refreshes when shown.
-    if (ctx?.sessionId !== targetSession) return
+    if (visit !== targetVisit) return
     if (res?.direct) {
       // Direct native binary stream pushes frames and state asynchronously with zero HTTP overhead.
       directActive = true
@@ -158,6 +160,7 @@ codenomad.contextChanged.Connect((next) => {
   const prevSession = ctx?.sessionId
   ctx = next || ctx
   if (ctx.sessionId !== prevSession) {
+    visit += 1
     state = null
     launcher = { installed: launcher.installed, starting: false, error: null, offers: [], scenes: [] }
     launching = false
@@ -193,26 +196,26 @@ function updateSettings(patch) {
 }
 
 // RTX can outlast one call: each state call waits for this conversation's launch, so this loop paces itself.
-async function followLaunch(includeTree, targetSession) {
-  for (let i = 0; i < 6 && launcher.starting && !state && ctx?.sessionId === targetSession; i++) {
+async function followLaunch(includeTree, targetVisit) {
+  for (let i = 0; i < 6 && launcher.starting && !state && visit === targetVisit; i++) {
     await connectState(includeTree)
   }
 }
 
 async function refresh(includeTree) {
-  const targetSession = ctx?.sessionId
+  const targetVisit = visit
   await connectState(includeTree)
-  await followLaunch(includeTree, targetSession)
+  await followLaunch(includeTree, targetVisit)
 }
 
 async function launchEngine(opts) {
   if (launching || !codenomad.viewport) return
   launching = true
   launcher.error = null
-  const targetSession = ctx?.sessionId
+  const targetVisit = visit
   try {
     const res = await codenomad.viewport.input(Object.assign({ integration: INTEGRATION, kind: "launch" }, opts || {}))
-    if (ctx?.sessionId !== targetSession) return
+    if (visit !== targetVisit) return
     // Neither starting nor failed (the engine is up but its first read did not answer): ask for the state.
     if (res && res.status === "unavailable" && !res.starting && typeof res.error !== "string") {
       await refresh(inspectorOpen)
@@ -231,23 +234,25 @@ async function launchEngine(opts) {
       }
       state = null
       directActive = false
-      await followLaunch(inspectorOpen, targetSession)
+      await followLaunch(inspectorOpen, targetVisit)
     } else {
       await connectState(inspectorOpen)
     }
   } catch (err) {
-    launcher.error = String(err?.message || err || label("Failed to start USD RTX.", "Échec du démarrage."))
+    if (visit === targetVisit) {
+      launcher.error = String(err?.message || err || label("Failed to start USD RTX.", "Échec du démarrage."))
+    }
   } finally {
-    launching = false
+    if (visit === targetVisit) launching = false
   }
 }
 
 async function attachOffer(offerId) {
   if (!codenomad.viewport || !offerId) return
-  const targetSession = ctx?.sessionId
+  const targetVisit = visit
   try {
     await codenomad.viewport.input({ integration: INTEGRATION, kind: "attach_offer", offer_id: offerId })
-    if (ctx?.sessionId !== targetSession) return
+    if (visit !== targetVisit) return
     await connectState(inspectorOpen)
   } catch (_) {
     // Ignore transient attach error.
@@ -256,7 +261,7 @@ async function attachOffer(offerId) {
 
 async function stopEngine() {
   if (!codenomad.viewport) return
-  const targetSession = ctx?.sessionId
+  const targetVisit = visit
   try {
     // Stop is never a direct-stream input: the plugin checks this conversation's binding and the expected host.
     const req = { integration: INTEGRATION, kind: "stop" }
@@ -266,7 +271,7 @@ async function stopEngine() {
   } catch (_) {
     // Ignore transient disconnect while process exits.
   }
-  if (ctx?.sessionId !== targetSession) return
+  if (visit !== targetVisit) return
   state = null
   directActive = false
   settingsOpen = false
