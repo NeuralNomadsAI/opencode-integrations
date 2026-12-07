@@ -373,7 +373,9 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       if (
         launcher.isStarting(sessionID) &&
         !registry.binding(sessionID) &&
-        (await verifyOwnership(sessionID, budget))
+        (await verifyOwnership(sessionID, budget)) &&
+        // Again after that wait: a host attached meanwhile is read at once.
+        !registry.binding(sessionID)
       ) {
         await launcher.waitForLaunch(sessionID, LAUNCH_WAIT_MS, budget)
       }
