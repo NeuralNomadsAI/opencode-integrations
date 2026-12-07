@@ -251,26 +251,29 @@ it("installs usd-previs binary and NVIDIA runtime atomically and reports inspect
   }
 })
 
-it("lists project USD scenes, attaches live offers, and stops hosts via shutdown RPC", async () => {
+it("auto-attaches the only free host when opening the panel, lists multiple offers, and stops via shutdown RPC", async () => {
   const project = mkdtempSync(join(tmpdir(), "usd-scenes-test-"))
   let shutdownCalled = false
-  const host = await startFakeHost({
-    hostVersion: readPackage().version,
-    appVersion: readPackage().version,
-    capabilities: {
-      methods: ["hello", "context", "shutdown"],
-      operations: [],
-      undo: "transactional",
-      background: false,
-    },
-    methods: {
-      context: () => ({ document: "hero.usda", revision: 1, camera_mode: "agent" }),
-      shutdown: () => {
-        shutdownCalled = true
-        return { status: "stopping" }
+  const makeHost = (doc: string) =>
+    startFakeHost({
+      hostVersion: readPackage().version,
+      appVersion: readPackage().version,
+      capabilities: {
+        methods: ["hello", "context", "shutdown"],
+        operations: [],
+        undo: "transactional",
+        background: false,
       },
-    },
-  })
+      methods: {
+        context: () => ({ document: doc, revision: 1, camera_mode: "agent" }),
+        shutdown: () => {
+          shutdownCalled = true
+          return { status: "stopping" }
+        },
+      },
+    })
+  const host = await makeHost("hero.usda")
+  const host2 = await makeHost("alt.usda")
   const plugin = await loadPlugin()
   try {
     mkdirSync(join(project, "scenes"), { recursive: true })
@@ -285,33 +288,57 @@ it("lists project USD scenes, attaches live offers, and stops hosts via shutdown
       ["scenes/hero.usda"],
     )
 
-    assert.deepEqual(await plugin.rpc("advertise", announcement(host.endpoint, host.scriptHandle)), {
-      outcome: "accepted",
-    })
+    // Single free offer: opening the panel attaches it immediately without a prior tool call.
+    assert.deepEqual(
+      await plugin.rpc("advertise", announcement(host.endpoint, host.scriptHandle, { offer_key: "usd-1" })),
+      { outcome: "accepted" },
+    )
 
-    const idle = (await plugin.rpc("viewportState", { sessionID: "ses_panel" })) as {
-      status: string
-      offers: Array<{ offerID: string; label: string }>
-    }
-    assert.equal(idle.status, "unavailable")
-    assert.equal(idle.offers.length, 1)
-
-    const attached = (await plugin.rpc("viewportInput", {
-      sessionID: "ses_panel",
-      kind: "attach_offer",
-      offer_id: idle.offers[0]?.offerID,
-    })) as { document: string }
-    assert.equal(attached.document, "hero.usda")
+    const autoAttached = (await plugin.rpc("viewportState", { sessionID: "ses_test" })) as { document: string }
+    assert.equal(autoAttached.document, "hero.usda")
 
     const stopped = (await plugin.rpc("viewportInput", {
-      sessionID: "ses_panel",
+      sessionID: "ses_test",
       kind: "stop",
     })) as { status: string }
     assert.equal(stopped.status, "unavailable")
     assert.equal(shutdownCalled, true)
+
+    // Multiple free offers: panel stays idle and lists both so the user chooses explicitly via attach_offer.
+    assert.deepEqual(
+      await plugin.rpc(
+        "advertise",
+        announcement(host.endpoint, host.scriptHandle, { label: "hero.usda", offer_key: "usd-1" }),
+      ),
+      { outcome: "accepted" },
+    )
+    assert.deepEqual(
+      await plugin.rpc(
+        "advertise",
+        announcement(host2.endpoint, host2.scriptHandle, { label: "alt.usda", offer_key: "usd-2" }),
+      ),
+      { outcome: "accepted" },
+    )
+
+    const idle = (await plugin.rpc("viewportState", { sessionID: "ses_other" })) as {
+      status: string
+      offers: Array<{ offerID: string; label: string }>
+    }
+    assert.equal(idle.status, "unavailable")
+    assert.equal(idle.offers.length, 2)
+
+    const altOffer = idle.offers.find((o) => o.label === "alt.usda")
+    assert.ok(altOffer)
+    const attached = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_other",
+      kind: "attach_offer",
+      offer_id: altOffer.offerID,
+    })) as { document: string }
+    assert.equal(attached.document, "alt.usda")
   } finally {
     await plugin.cleanup()
     await host.close()
+    await host2.close()
     rmSync(project, { recursive: true, force: true })
   }
 })

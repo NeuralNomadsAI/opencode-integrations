@@ -170,131 +170,6 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     rememberAttachment: (sessionID) => attachments.remember(sessionID),
     forgetAttachment: (sessionID) => attachments.forget(sessionID),
   })
-  const resolveViewportEndpoint = (sessionID: unknown) => {
-    if (typeof sessionID !== "string" || !sessionID) return null
-    const bound = registry.binding(sessionID)
-    return bound ? { endpoint: bound.endpoint, scriptHandle: bound.scriptHandle } : null
-  }
-
-  const callViewport = async (
-    method: "context" | "viewport_frame" | "viewport_input" | "viewport_settings" | "focus" | "open_scene",
-    input: unknown,
-  ) => {
-    const payload = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>
-    const target = resolveViewportEndpoint(payload.sessionID)
-    if (!target) return { status: "unavailable" }
-    const { sessionID: _sid, integration: _int, script_handle: _sh, ...params } = payload
-    return await requestHost(
-      target.endpoint,
-      method,
-      { ...params, script_handle: target.scriptHandle },
-      { timeoutMs: 10_000 },
-    )
-  }
-
-  const handlers: Record<string, (input: unknown, context?: { signal?: AbortSignal }) => Promise<unknown>> = {
-    ...rpc.handlers,
-    advertise: trackAdvertise(registry, (input) => rpc.handlers.advertise?.(input) as Promise<unknown>, APP),
-    attachHost: async (input: unknown, context?: { signal?: AbortSignal }) => {
-      const result = (await rpc.handlers.attachHost?.(input, context)) as { outcome?: string }
-      const sessionID = (input as { sessionID?: unknown } | null)?.sessionID
-      if (result?.outcome === "attached" && typeof sessionID === "string") await attachments.remember(sessionID)
-      return result
-    },
-    detachHost: async (input: unknown, context?: { signal?: AbortSignal }) => {
-      const sessionID = (input as { sessionID?: unknown } | null)?.sessionID
-      if (typeof sessionID === "string" && (await bindings.snapshot(sessionID, context?.signal)))
-        await attachments.forget(sessionID)
-      return rpc.handlers.detachHost?.(input, context)
-    },
-    viewportState: async (input) => {
-      const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
-      const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
-      if (resolveViewportEndpoint(sessionID)) {
-        return callViewport("context", input)
-      }
-      const projectDir = await resolveSessionDir(sessionID)
-      return {
-        status: "unavailable",
-        ...launcher.statusFor(sessionID, projectDir),
-      }
-    },
-    viewportFrame: (input) => callViewport("viewport_frame", input),
-    viewportInput: async (input) => {
-      const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
-      const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
-      if (rec.kind === "launch") {
-        if (!sessionID) return { status: "error", error: "Missing sessionID." }
-        const projectDir = await resolveSessionDir(sessionID)
-        const launched = await launcher.start({
-          sessionID,
-          scenePath: typeof rec.scene === "string" ? rec.scene : undefined,
-          createNew: rec.new_scene === true,
-          projectDir,
-        })
-        if (!launched.ok) {
-          return {
-            status: "unavailable",
-            ...launcher.statusFor(sessionID, projectDir),
-            error: launched.error,
-          }
-        }
-        return callViewport("context", { sessionID })
-      }
-      if (rec.kind === "attach_offer") {
-        const offerID = typeof rec.offer_id === "string" ? rec.offer_id : ""
-        if (!sessionID || !offerID) return { status: "unavailable" }
-        const attached = registry.attach(offerID, sessionID, true)
-        if (attached.outcome === "attached") {
-          await attachments.remember(sessionID)
-          return callViewport("context", { sessionID })
-        }
-        const projectDir = await resolveSessionDir(sessionID)
-        return {
-          status: "unavailable",
-          ...launcher.statusFor(sessionID, projectDir),
-        }
-      }
-      if (rec.kind === "stop") {
-        if (sessionID) await launcher.stop(sessionID)
-        const projectDir = await resolveSessionDir(sessionID)
-        return {
-          status: "unavailable",
-          ...launcher.statusFor(sessionID, projectDir),
-        }
-      }
-      if (rec.kind === "open_scene") {
-        const { kind: _k, ...rest } = rec
-        return callViewport("open_scene", rest)
-      }
-      if (rec.kind === "settings") {
-        const { kind: _k, ...rest } = rec
-        return callViewport("viewport_settings", rest)
-      }
-      if (rec.kind === "focus") {
-        const { kind: _k, ...rest } = rec
-        return callViewport("focus", rest)
-      }
-      return callViewport("viewport_input", input)
-    },
-    panelBundle: async () => readPanelBundle(),
-  }
-
-  const assert = async (
-    context: ToolContext,
-    action: string,
-    resources: string[],
-    metadata?: Record<string, unknown>,
-  ) => {
-    await ctx.permission.assert({
-      sessionID: context.sessionID,
-      agent: context.agent,
-      action,
-      resources,
-      ...(metadata ? { metadata } : {}),
-      source: { type: "tool", messageID: context.messageID, id: context.id },
-    } as Parameters<typeof ctx.permission.assert>[0])
-  }
 
   const instructions = (ctx as unknown as { session?: { instructions?: { entry?: { put?: EntryPut } } } }).session
   const put = instructions?.instructions?.entry?.put
@@ -320,6 +195,138 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     hostError,
   })
   const { callHost, maintain } = hostSession
+
+  const callViewport = async (
+    method: "context" | "viewport_frame" | "viewport_input" | "viewport_settings" | "focus" | "open_scene",
+    input: unknown,
+    signal?: AbortSignal,
+  ): Promise<unknown> => {
+    const payload = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>
+    const { sessionID, integration: _int, script_handle: _sh, ...params } = payload
+    if (typeof sessionID !== "string" || !sessionID) return { status: "unavailable" }
+    // Through the tools' path, so opening the panel attaches the only free host (or restores its saved attachment).
+    const timeout = AbortSignal.timeout(15_000)
+    const context = {
+      sessionID,
+      agent: "panel",
+      messageID: "panel",
+      id: "panel",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    }
+    try {
+      return await callHost(context as unknown as ToolContext, method, { session_id: sessionID, ...params }, 10_000)
+    } catch {
+      return { status: "unavailable" }
+    }
+  }
+
+  const handlers: Record<string, (input: unknown, context?: { signal?: AbortSignal }) => Promise<unknown>> = {
+    ...rpc.handlers,
+    advertise: trackAdvertise(registry, (input) => rpc.handlers.advertise?.(input) as Promise<unknown>, APP),
+    attachHost: async (input: unknown, context?: { signal?: AbortSignal }) => {
+      const result = (await rpc.handlers.attachHost?.(input, context)) as { outcome?: string }
+      const sessionID = (input as { sessionID?: unknown } | null)?.sessionID
+      if (result?.outcome === "attached" && typeof sessionID === "string") await attachments.remember(sessionID)
+      return result
+    },
+    detachHost: async (input: unknown, context?: { signal?: AbortSignal }) => {
+      const sessionID = (input as { sessionID?: unknown } | null)?.sessionID
+      if (typeof sessionID === "string" && (await bindings.snapshot(sessionID, context?.signal)))
+        await attachments.forget(sessionID)
+      return rpc.handlers.detachHost?.(input, context)
+    },
+    viewportState: async (input, context) => {
+      const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
+      const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
+      if (sessionID) {
+        const live = (await callViewport("context", input, context?.signal)) as { status?: unknown } | null
+        if (live && live.status !== "unavailable") return live
+      }
+      const projectDir = await resolveSessionDir(sessionID)
+      return {
+        status: "unavailable",
+        ...launcher.statusFor(sessionID, projectDir),
+      }
+    },
+    viewportFrame: (input, context) => callViewport("viewport_frame", input, context?.signal),
+    viewportInput: async (input, context) => {
+      const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
+      const sessionID = typeof rec.sessionID === "string" ? rec.sessionID : ""
+      if (rec.kind === "launch") {
+        if (!sessionID) return { status: "error", error: "Missing sessionID." }
+        const authority = await bindings.snapshot(sessionID, context?.signal)
+        if (!authority || !registry.current(authority)) return { status: "unavailable" }
+        const projectDir = await resolveSessionDir(sessionID)
+        const launched = await launcher.start({
+          sessionID,
+          scenePath: typeof rec.scene === "string" ? rec.scene : undefined,
+          createNew: rec.new_scene === true,
+          projectDir,
+        })
+        if (!launched.ok) {
+          return {
+            status: "unavailable",
+            ...launcher.statusFor(sessionID, projectDir),
+            error: launched.error,
+          }
+        }
+        return callViewport("context", { sessionID }, context?.signal)
+      }
+      if (rec.kind === "attach_offer") {
+        const offerID = typeof rec.offer_id === "string" ? rec.offer_id : ""
+        if (!sessionID || !offerID) return { status: "unavailable" }
+        const authority = await bindings.snapshot(sessionID, context?.signal)
+        const attached = authority && registry.current(authority) ? registry.attach(offerID, sessionID, true) : null
+        if (attached?.outcome === "attached") {
+          await attachments.remember(sessionID)
+          return callViewport("context", { sessionID }, context?.signal)
+        }
+        const projectDir = await resolveSessionDir(sessionID)
+        return {
+          status: "unavailable",
+          ...launcher.statusFor(sessionID, projectDir),
+        }
+      }
+      if (rec.kind === "stop") {
+        if (sessionID && (await bindings.snapshot(sessionID, context?.signal))) await launcher.stop(sessionID)
+        const projectDir = await resolveSessionDir(sessionID)
+        return {
+          status: "unavailable",
+          ...launcher.statusFor(sessionID, projectDir),
+        }
+      }
+      if (rec.kind === "open_scene") {
+        const { kind: _k, ...rest } = rec
+        return callViewport("open_scene", rest, context?.signal)
+      }
+      if (rec.kind === "settings") {
+        const { kind: _k, ...rest } = rec
+        return callViewport("viewport_settings", rest, context?.signal)
+      }
+      if (rec.kind === "focus") {
+        const { kind: _k, ...rest } = rec
+        return callViewport("focus", rest, context?.signal)
+      }
+      return callViewport("viewport_input", input, context?.signal)
+    },
+    panelBundle: async () => readPanelBundle(),
+  }
+
+  const assert = async (
+    context: ToolContext,
+    action: string,
+    resources: string[],
+    metadata?: Record<string, unknown>,
+  ) => {
+    await ctx.permission.assert({
+      sessionID: context.sessionID,
+      agent: context.agent,
+      action,
+      resources,
+      ...(metadata ? { metadata } : {}),
+      source: { type: "tool", messageID: context.messageID, id: context.id },
+    } as Parameters<typeof ctx.permission.assert>[0])
+  }
 
   const call = (context: ToolContext, method: string, params: Record<string, unknown>, timeoutMs?: number) =>
     callHost(context, method, { session_id: context.sessionID, ...params }, timeoutMs)
