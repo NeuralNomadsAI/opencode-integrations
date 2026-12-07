@@ -132,7 +132,8 @@ export function createHostSession(options: HostSessionOptions) {
         running?: string
         seconds?: number
       }
-      if (!status.busy) return null
+      // A caller that gave up meanwhile hears nothing either way.
+      if (!status.busy || signal.aborted) return null
       return `${appName} is still running ${status.running ?? "a request"} (${status.seconds ?? "?"} s so far): it goes on in ${appName}, nothing is lost. ${app}_context answers once it has finished; read it before acting again.`
     } catch {
       // The caller gave up: nothing is known about the host.

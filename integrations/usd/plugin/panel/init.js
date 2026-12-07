@@ -298,7 +298,11 @@ async function followLaunch(includeTree, targetVisit) {
 function unanswered() {
   state = null
   directActive = false
-  launcher = Object.assign({}, launcher, { starting: false, installing: false, error: lostLaunch || UNANSWERED() })
+  launcher = Object.assign({}, launcher, {
+    starting: false,
+    installing: false,
+    error: lostLaunch ? `${lostLaunch} ${UNANSWERED()}` : UNANSWERED(),
+  })
 }
 const UNANSWERED = () =>
   label(
@@ -352,8 +356,9 @@ async function launchEngine(opts) {
     // No launch status in the reply (rejected, empty, or a bare refusal): the launch may still have been accepted,
     // the state says.
     if (!res || typeof res !== "object" || !("installed" in res)) {
-      // Handed to whichever read decides next (see connectState), shown unless the state explains where things stand.
-      lostLaunch = failed || label("Failed to start USD RTX.", "Échec du démarrage.")
+      // Handed to whichever read decides next (see connectState), shown unless the state explains where things stand;
+      // a state read since the click already said (a launch it found, or a Cancel), so it is not re-armed.
+      if (seq === stateSeq) lostLaunch = failed || label("Failed to start USD RTX.", "Échec du démarrage.")
     }
     // The reply carries the launch's status (starting or installing, its ID) or a refusal: shown at once, unless a
     // state read since says newer. Then the state says where it stands, follows the launch, says when nothing answers.
