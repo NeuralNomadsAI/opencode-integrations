@@ -324,8 +324,6 @@ export function createUsdLauncher(deps: {
       }
     }
 
-    lastError.delete(sessionID)
-
     const offerKey = `usd-managed-${randomBytes(8).toString("hex")}`
     launchingKeys.add(offerKey)
     const creating = createIfMissing ? scenePath : undefined

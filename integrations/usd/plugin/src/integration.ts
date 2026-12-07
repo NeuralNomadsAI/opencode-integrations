@@ -375,6 +375,8 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       // `starting`, so the panel asks again instead of stopping on the launcher.
       const status = launcher.statusFor(sessionID, locationDir())
       if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
+      // A host is attached but its read did not answer: not the idle launcher, a failed read the panel retries.
+      if (registry.binding(sessionID)) return { status: "unavailable" }
       return { status: "unavailable", ...status }
     },
     viewportFrame: (input, context) => callBoundViewport("viewport_frame", input, context?.signal),
