@@ -367,9 +367,15 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       if (launcher.isStarting(sessionID) && (await verifyOwnership(sessionID, budget))) {
         await launcher.waitForLaunch(sessionID, LAUNCH_WAIT_MS, budget)
       }
-      // A host already attached (even one attached during a launch) is read: no auto-attach can happen then.
-      if (!launcher.isStarting(sessionID) || registry.binding(sessionID)) {
-        const live = (await readViewportState(input, budget)) as { status?: unknown } | null
+      // A host already attached (even one attached during a launch) is read; during a launch only that bound host,
+      // never auto-attaching another one if it goes away meanwhile.
+      const starting = launcher.isStarting(sessionID)
+      if (!starting || registry.binding(sessionID)) {
+        const live = (await (starting
+          ? callBoundViewport("context", input, budget)
+          : readViewportState(input, budget))) as {
+          status?: unknown
+        } | null
         if (live && live.status !== "unavailable") return live
       }
       // Taken with nothing awaited since the read decision: a launch ending during the check below still reports
@@ -400,8 +406,9 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         // Answered at once with the launch's status (starting or installing, its ID for Cancel), or the refusal
         // that is already settled; the panel then follows the launch through viewportState.
         const refused = await Promise.race([launch, Promise.resolve(null)])
-        const status = launcher.statusFor(sessionID, projectDir)
         if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
+        // Taken after the last await: an install failing meanwhile is reported, not a stale `starting`.
+        const status = launcher.statusFor(sessionID, projectDir)
         // The conversation's own error (e.g. the first launch's real failure) comes before this call's refusal.
         return refused && !refused.ok
           ? { status: "unavailable", ...status, error: status.error ?? refused.error }

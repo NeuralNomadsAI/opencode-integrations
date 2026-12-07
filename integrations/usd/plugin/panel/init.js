@@ -324,7 +324,8 @@ async function launchEngine(opts) {
     if (visit !== targetVisit) return
     // The reply carries the launch's status (starting or installing, its ID) or a refusal: shown at once, unless a
     // state read since says newer. Then the state says where it stands, follows the launch, says when nothing answers.
-    if (seq === stateSeq && res && typeof res === "object" && "installed" in res) {
+    // A host confirmed meanwhile (even by a read asked before the click) stays shown.
+    if (!state && seq === stateSeq && res && typeof res === "object" && "installed" in res) {
       state = null
       directActive = false
       applyLauncher(res)
