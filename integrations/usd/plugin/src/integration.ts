@@ -543,9 +543,10 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       if (action === "start") {
         const target = typeof args.path === "string" && args.path ? args.path : "Start USD RTX engine"
         await assert(context, PERMISSIONS.apply, [target])
-        // Installing the engine (a binary and its NVIDIA runtime) asks for its own permission.
-        if (inspectHost(env).kind !== "found")
-          await assert(context, PERMISSIONS.install, ["Install the USD RTX engine"])
+        // Installing the engine (a binary and its NVIDIA runtime) asks for its own permission; without it asked
+        // here, the launch installs nothing (even if the engine disappears meanwhile).
+        const installAllowed = inspectHost(env).kind !== "found"
+        if (installAllowed) await assert(context, PERMISSIONS.install, ["Install the USD RTX engine"])
         if (!(await verifyOwnership(context.sessionID, context.signal))) {
           throw new Error("This conversation's ownership is unverifiable: try again.")
         }
