@@ -123,7 +123,8 @@ export function createHostSession(options: HostSessionOptions) {
   // Within the caller's own deadline (its signal).
   const diagnose = async (sessionID: string, bound: HostBinding, code: string, signal: AbortSignal) => {
     const host = reached.get(sessionID)
-    if (!host || wsl()) return null
+    // A caller that gave up hears nothing.
+    if (!host || wsl() || signal.aborted) return null
     const closed = crash.closedMessage(host, isAlive)
     if (closed || code === "unreachable" || !bound.methods.includes("status")) return closed
     try {

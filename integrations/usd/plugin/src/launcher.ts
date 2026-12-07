@@ -522,6 +522,7 @@ export function createUsdLauncher(deps: {
     verifyOwnership?: () => Promise<boolean>,
     cancelLaunch = false,
   ): Promise<{ ok: boolean }> => {
+    const errorAtStop = lastError.get(sessionID)
     const bound = registry.binding(sessionID)
     if (expectedOfferID && bound && bound.offerID !== expectedOfferID) {
       return { ok: false }
@@ -574,7 +575,8 @@ export function createUsdLauncher(deps: {
         }, 600)
       }
     }
-    lastError.delete(sessionID)
+    // Stop clears only the error it found, never one a launch running or ending meanwhile reported.
+    if (!pending.has(sessionID) && lastError.get(sessionID) === errorAtStop) lastError.delete(sessionID)
     return { ok: true }
   }
 
