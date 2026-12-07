@@ -42,7 +42,7 @@ async function connectState(includeTree) {
       integration: INTEGRATION,
       include_tree: !!includeTree,
     })
-    if (seq !== stateSeq || visit !== targetVisit) return
+    if (seq !== stateSeq || visit !== targetVisit) return true
     if (next && next.status !== "unavailable") {
       state = next
       launcher.error = null
@@ -76,8 +76,10 @@ async function connectState(includeTree) {
         }
       }
     }
+    return true
   } catch (_) {
     // Keep last known state on transient hiccup.
+    return false
   }
 }
 
@@ -229,13 +231,14 @@ function updateSettings(patch) {
   void sendInput(Object.assign({ kind: "settings" }, patch), true)
 }
 
-// RTX can outlast one call: each state call waits for this conversation's launch, so this loop paces itself.
-// Reads once more after the launch ends, in case its first read did not answer in time.
+// A launch (with a first install, gigabytes) can outlast many calls: each state call waits for it, so this loop
+// paces itself for as long as it runs. It reads once more after the launch ends, in case that read did not
+// answer in time, and stops on a failed read (Refresh resumes).
 async function followLaunch(includeTree, targetVisit) {
   let wasStarting = launcher.starting
-  for (let i = 0; i < 8 && !state && visit === targetVisit && (launcher.starting || wasStarting); i++) {
+  while (!state && visit === targetVisit && (launcher.starting || wasStarting)) {
     wasStarting = launcher.starting
-    await connectState(includeTree)
+    if (!(await connectState(includeTree))) return
   }
 }
 

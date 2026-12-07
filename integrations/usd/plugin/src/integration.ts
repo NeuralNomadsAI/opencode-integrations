@@ -11,7 +11,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 
 import { closedMessage, crashReport, silentMessage } from "./closed.ts"
-import { inspectHost, installHost } from "./host-install.ts"
+import { inspectHost, installHostShared } from "./host-install.ts"
 import {
   type AttachmentStorage,
   buildPluginTools,
@@ -165,7 +165,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       get: ctx.session?.get ? (input) => ctx.session.get(input as Parameters<typeof ctx.session.get>[0]) : undefined,
     },
     inspectHost: async () => inspectHost(env),
-    installHost: async () => installHost(marker, pkg.version, env),
+    installHost: async () => installHostShared(marker, pkg.version, env),
     wsl: deps.wsl,
   })
   const bindings = rpc.bindings as SessionBindings
@@ -183,7 +183,8 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     offerForKey: (offerKey) => attachments.offerForKey(offerKey),
     rememberAttachment: (sessionID) => attachments.remember(sessionID),
     forgetAttachment: (sessionID) => attachments.forget(sessionID),
-    install: () => installHost(marker, pkg.version, env),
+    // The Install button's own path: refused under WSL, one install for the whole daemon.
+    install: () => rpc.handlers.installHost?.(undefined) as Promise<{ outcome: string; detail?: string }>,
   })
   const offerInstanceIds = new Map<string, string>()
 

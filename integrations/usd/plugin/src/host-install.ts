@@ -136,6 +136,31 @@ function runInstallRuntimeProcess(binaryPath: string, runtimeDir: string, env: N
   })
 }
 
+const INSTALL_SYMBOL = Symbol.for("neuralnomads.usd.install")
+type InstallStore = Record<symbol, Promise<InstallHostOutput> | undefined>
+
+// The install in flight in this daemon, if any (every OpenCode location shares it).
+export function installInFlight(): Promise<InstallHostOutput> | undefined {
+  return (globalThis as unknown as InstallStore)[INSTALL_SYMBOL]
+}
+
+// One install at a time for the whole daemon: a second caller (a panel launch, the Install button, another
+// project) joins the running one instead of writing the same files concurrently.
+export function installHostShared(
+  marker: IntegrationMarker,
+  version: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<InstallHostOutput> {
+  const store = globalThis as unknown as InstallStore
+  const running = store[INSTALL_SYMBOL]
+  if (running) return running
+  const install = installHost(marker, version, env).finally(() => {
+    if (store[INSTALL_SYMBOL] === install) store[INSTALL_SYMBOL] = undefined
+  })
+  store[INSTALL_SYMBOL] = install
+  return install
+}
+
 export async function installHost(
   _marker: IntegrationMarker,
   version: string,

@@ -8,6 +8,7 @@ import {
   defaultRuntimeDir,
   hasValidRuntime,
   inspectHost,
+  installInFlight,
   resolveUsdPrevisBinary,
 } from "./host-install.ts"
 import { type OfferRegistry, requestHost } from "./kit.ts"
@@ -118,7 +119,6 @@ export function createUsdLauncher(deps: {
   install: () => Promise<{ outcome: string; detail?: string }>
 }) {
   const { env, registry, offerForKey, rememberAttachment, forgetAttachment, install } = deps
-  let installing: Promise<{ outcome: string; detail?: string }> | undefined
   // Every spawned engine by its offer key, so a later launch never orphans an earlier one.
   const managed = new Map<string, ManagedProcess>()
   const pending = new Map<string, Promise<LaunchResult>>()
@@ -156,7 +156,7 @@ export function createUsdLauncher(deps: {
       .map((offer) => ({ offerID: offer.offerID, label: offer.label }))
     return {
       installed,
-      installing: installing !== undefined && pending.has(sessionID),
+      installing: installInFlight() !== undefined && pending.has(sessionID),
       starting: pending.has(sessionID),
       error: lastError.get(sessionID) ?? null,
       offers,
@@ -224,21 +224,30 @@ export function createUsdLauncher(deps: {
     }
 
     const runtimeDir = defaultRuntimeDir(env)
-    if (!resolveUsdPrevisBinary(env) || !hasValidRuntime(runtimeDir)) {
-      // First launch: the engine and its NVIDIA runtime install themselves, once for every conversation.
-      installing ??= install().finally(() => {
-        installing = undefined
+    const running = installInFlight()
+    if (running || !resolveUsdPrevisBinary(env) || !hasValidRuntime(runtimeDir)) {
+      // First launch: the engine and its NVIDIA runtime install themselves (one install for the whole daemon,
+      // joined while it runs, even once its files start to appear). Stopping only stops this launch's wait.
+      const installed = await new Promise<{ outcome: string; detail?: string } | null>((done) => {
+        const onAbort = () => done(null)
+        if (effectiveSignal.aborted) return onAbort()
+        effectiveSignal.addEventListener("abort", onAbort, { once: true })
+        ;(running ?? install())
+          .catch((error: unknown) => ({
+            outcome: "failed",
+            detail: error instanceof Error ? error.message : String(error),
+          }))
+          .then((result) => {
+            effectiveSignal.removeEventListener("abort", onAbort)
+            done(result)
+          })
       })
-      const installed = await installing.catch((error: unknown) => ({
-        outcome: "failed",
-        detail: error instanceof Error ? error.message : String(error),
-      }))
+      if (!installed || disposed || effectiveSignal.aborted) return { ok: false, error: "Launch cancelled." }
       if (installed.outcome !== "installed") {
         const msg = installed.detail || "Installing the USD RTX engine failed."
         lastError.set(sessionID, msg)
         return { ok: false, error: msg }
       }
-      if (disposed || effectiveSignal.aborted) return { ok: false, error: "Launch cancelled." }
     }
     const binary = resolveUsdPrevisBinary(env)
     if (!binary || !hasValidRuntime(runtimeDir)) {

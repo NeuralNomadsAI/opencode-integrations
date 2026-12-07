@@ -71,7 +71,8 @@ jobs:
             bin: usd-previs.exe
             ovstage_url: https://github.com/NVIDIA-Omniverse/ovstage/releases/download/v0.4.0/ovstage%400.4.0.1794520352.987892c3.windows-x86_64.zip
             ovrtx_url: https://github.com/NVIDIA-Omniverse/ovrtx/releases/download/v0.7.0/ovrtx%400.7.0.1794596436.0f2886e1.windows-x86_64.zip
-          - os: ubuntu-latest
+          # 22.04 (glibc 2.35), like NVIDIA's manylinux_2_35 runtime: newer runners raise the binary's glibc floor.
+          - os: ubuntu-22.04
             asset: usd-previs-linux-x86_64
             bin: usd-previs
             ovstage_url: https://github.com/NVIDIA-Omniverse/ovstage/releases/download/v0.4.0/ovstage%400.4.0.1794520352.987892c3.manylinux_2_35_x86_64.zip
@@ -159,12 +160,6 @@ jobs:
           registry-url: https://registry.npmjs.org
       - run: npm ci
       - run: npm run build
-      # Trusted publishing (OIDC): no npm token exists; provenance is attached.
-      - name: Publish
-        env:
-          INTEGRATION: ${{ inputs.integration }}
-          DIST_TAG: ${{ inputs.dist-tag }}
-        run: npm publish --workspace "integrations/$INTEGRATION/plugin" --provenance --access public --tag "$DIST_TAG"
       - id: payload
         name: Locate the host payload
         env:
@@ -203,4 +198,23 @@ jobs:
             (cd "$RUNNER_TEMP/usd-assets" && sha256sum usd-previs-* > SHA256SUMS.txt)
             assets+=("$RUNNER_TEMP/usd-assets/usd-previs-windows-x86_64.exe" "$RUNNER_TEMP/usd-assets/usd-previs-linux-x86_64" "$RUNNER_TEMP/usd-assets/SHA256SUMS.txt")
           fi
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest=false "${assets[@]}"
+          # A rerun after a later failure finds the release already made.
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "$TAG already exists"
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest=false "${assets[@]}"
+          fi
+      # Last, so a published plugin never points at release assets that do not exist yet.
+      # Trusted publishing (OIDC): no npm token exists; provenance is attached.
+      - name: Publish
+        env:
+          INTEGRATION: ${{ inputs.integration }}
+          DIST_TAG: ${{ inputs.dist-tag }}
+        run: |
+          name=$(node -p "require('./integrations/$INTEGRATION/plugin/package.json').name")
+          version=$(node -p "require('./integrations/$INTEGRATION/plugin/package.json').version")
+          if npm view "$name@$version" version > /dev/null 2>&1; then
+            echo "$name@$version is already published"
+          else
+            npm publish --workspace "integrations/$INTEGRATION/plugin" --provenance --access public --tag "$DIST_TAG"
+          fi
