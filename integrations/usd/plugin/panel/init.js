@@ -92,6 +92,8 @@ async function sendInput(payload, wantRemoteState) {
       if (wantRemoteState) {
         await connectState(inspectorOpen)
       } else {
+        // A camera move answers with the host's new state (camera mode included): keep it.
+        if (state && typeof res.revision === "number") state = Object.assign({ offer_id: state.offer_id }, res)
         await codenomad.viewport.frame({ integration: INTEGRATION })
       }
     } else {
@@ -148,6 +150,8 @@ codenomad.contextChanged.Connect((next) => {
   ctx = next || ctx
   if (ctx.sessionId !== prevSession) {
     state = null
+    launcher = { installed: launcher.installed, starting: false, error: null, offers: [], scenes: [] }
+    launching = false
     directActive = false
     tree = []
     selectedPrim = null

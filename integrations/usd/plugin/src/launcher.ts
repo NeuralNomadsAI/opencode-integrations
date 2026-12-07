@@ -109,6 +109,7 @@ export function createUsdLauncher(deps: {
   // Every spawned engine by its offer key, so a later launch never orphans an earlier one.
   const managed = new Map<string, ManagedProcess>()
   const pending = new Map<string, Promise<LaunchResult>>()
+  const cancels = new Map<string, AbortController>()
   const lastError = new Map<string, string>()
   const launchingKeys = sharedLaunchingKeys()
   const stoppingOffers = sharedStoppingOffers()
@@ -161,7 +162,14 @@ export function createUsdLauncher(deps: {
   const start = (input: LaunchInput): Promise<LaunchResult> => {
     const running = pending.get(input.sessionID)
     if (running) return running
-    const launch = launchOnce(input).finally(() => pending.delete(input.sessionID))
+    // Stop cancels this launch, wherever it stands.
+    const cancel = new AbortController()
+    cancels.set(input.sessionID, cancel)
+    const signal = input.signal ? AbortSignal.any([input.signal, cancel.signal]) : cancel.signal
+    const launch = launchOnce({ ...input, signal }).finally(() => {
+      pending.delete(input.sessionID)
+      cancels.delete(input.sessionID)
+    })
     pending.set(input.sessionID, launch)
     return launch
   }
@@ -379,6 +387,7 @@ export function createUsdLauncher(deps: {
     if (expectedOfferID && bound && bound.offerID !== expectedOfferID) {
       return { ok: false }
     }
+    cancels.get(sessionID)?.abort()
     const targetOfferID = bound?.offerID ?? expectedOfferID
     if (bound) {
       // Keep the stopping host out of auto-attach and the offer list until its offer is withdrawn.

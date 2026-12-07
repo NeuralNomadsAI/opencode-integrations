@@ -51,6 +51,14 @@ const MAX_TEXT = 100_000
 // A panel answer's whole budget, below CodeNomad's 19 s panel call timeout; a launch wait leaves time to read.
 const PANEL_BUDGET_MS = 15_000
 const LAUNCH_WAIT_MS = 10_000
+// Host answers carry its context (directly, or under `state` for frames): only the panel's version-checked state
+// read may hand out the stream endpoint.
+const withoutStream = (out: unknown): unknown => {
+  if (!out || typeof out !== "object" || Array.isArray(out)) return out
+  const { direct_stream: _ds, direct_shm: _shm, ...rest } = out as Record<string, unknown>
+  if (rest.state && typeof rest.state === "object") rest.state = withoutStream(rest.state)
+  return rest
+}
 const panelBudget = (signal?: AbortSignal) =>
   signal ? AbortSignal.any([signal, AbortSignal.timeout(PANEL_BUDGET_MS)]) : AbortSignal.timeout(PANEL_BUDGET_MS)
 // Rune sends only these view-only kinds over the engine's direct stream; everything else uses verified RPC.
@@ -277,6 +285,8 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
       if (!current || current.offerID !== held.bound.offerID || current.scriptHandle !== held.bound.scriptHandle) {
         return { status: "unavailable" }
       }
+      // The answer hands out the stream endpoint: the conversation must still own it after the host replied.
+      if (!(await verifyOwnership(sessionID, context.signal))) return { status: "unavailable" }
       recordInstanceId(held.bound.offerID, out)
       return tagState(held.bound.offerID, out)
     } catch {
@@ -319,20 +329,11 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         if (!current || current.offerID !== bound.offerID || current.scriptHandle !== bound.scriptHandle) {
           return { status: "unavailable" }
         }
+        if (!(await verifyOwnership(sessionID, callSignal))) return { status: "unavailable" }
         recordInstanceId(bound.offerID, out)
         return tagState(bound.offerID, out)
       }
-      // Other answers carry the same context (directly, or under `state` for frames): never forward its stream
-      // endpoint, which only the context above hands out after the version check.
-      if (out && typeof out === "object") {
-        const { direct_stream: _ds, direct_shm: _shm, ...rest } = out as Record<string, unknown>
-        if (rest.state && typeof rest.state === "object") {
-          const { direct_stream: _sds, direct_shm: _sshm, ...state } = rest.state as Record<string, unknown>
-          rest.state = state
-        }
-        return rest
-      }
-      return out
+      return withoutStream(out)
     } catch {
       return { status: "unavailable" }
     }
@@ -470,8 +471,8 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     } as Parameters<typeof ctx.permission.assert>[0])
   }
 
-  const call = (context: ToolContext, method: string, params: Record<string, unknown>, timeoutMs?: number) =>
-    callHost(context, method, { session_id: context.sessionID, ...params }, timeoutMs)
+  const call = async (context: ToolContext, method: string, params: Record<string, unknown>, timeoutMs?: number) =>
+    withoutStream(await callHost(context, method, { session_id: context.sessionID, ...params }, timeoutMs))
 
   const executors: Record<
     string,
