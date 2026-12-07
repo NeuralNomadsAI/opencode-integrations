@@ -222,6 +222,8 @@ export function createUsdLauncher(deps: {
     if (disposed || effectiveSignal.aborted) {
       return { ok: false, error: "Launch cancelled." }
     }
+    // A new try starts clean: the previous one's error is not this one's.
+    lastError.delete(sessionID)
 
     const runtimeDir = defaultRuntimeDir(env)
     const running = installInFlight()
@@ -518,5 +520,8 @@ export function createUsdLauncher(deps: {
 
   const isStarting = (sessionID: string) => pending.has(sessionID)
 
-  return { statusFor, isReservedOffer, isStarting, start, waitForLaunch, stop, dispose }
+  // The panel's Cancel: this conversation's launch stops waiting (a shared install goes on for the others).
+  const cancel = (sessionID: string) => cancels.get(sessionID)?.abort()
+
+  return { statusFor, isReservedOffer, isStarting, start, waitForLaunch, cancel, stop, dispose }
 }

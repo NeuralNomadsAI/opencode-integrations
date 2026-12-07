@@ -43,7 +43,9 @@ async function connectState(includeTree) {
       include_tree: !!includeTree,
     })
     if (seq !== stateSeq || visit !== targetVisit) return true
-    if (next && next.status !== "unavailable") {
+    // No answer at all (a transport error) is a failed read, not a state.
+    if (!next || typeof next !== "object") return false
+    if (next.status !== "unavailable") {
       state = next
       launcher.error = null
       directActive = !!(next.direct_stream || next.direct_shm)
@@ -65,15 +67,13 @@ async function connectState(includeTree) {
     } else {
       state = null
       directActive = false
-      if (next && typeof next === "object") {
-        launcher = {
-          installed: next.installed !== false,
-          installing: !!next.installing,
-          starting: !!next.starting,
-          error: typeof next.error === "string" ? next.error : null,
-          offers: Array.isArray(next.offers) ? next.offers : [],
-          scenes: Array.isArray(next.scenes) ? next.scenes : [],
-        }
+      launcher = {
+        installed: next.installed !== false,
+        installing: !!next.installing,
+        starting: !!next.starting,
+        error: typeof next.error === "string" ? next.error : null,
+        offers: Array.isArray(next.offers) ? next.offers : [],
+        scenes: Array.isArray(next.scenes) ? next.scenes : [],
       }
     }
     return true
@@ -233,13 +233,32 @@ function updateSettings(patch) {
 
 // A launch (with a first install, gigabytes) can outlast many calls: each state call waits for it, so this loop
 // paces itself for as long as it runs. It reads once more after the launch ends, in case that read did not
-// answer in time, and stops on a failed read (Refresh resumes).
+// answer in time, and gives up after a few failed reads in a row (Refresh resumes). One loop per visit.
+let following = null
 async function followLaunch(includeTree, targetVisit) {
-  let wasStarting = launcher.starting
-  while (!state && visit === targetVisit && (launcher.starting || wasStarting)) {
-    wasStarting = launcher.starting
-    if (!(await connectState(includeTree))) return
+  if (following === targetVisit) return
+  following = targetVisit
+  try {
+    let wasStarting = launcher.starting
+    let failures = 0
+    while (!state && visit === targetVisit && (launcher.starting || wasStarting) && failures < 3) {
+      wasStarting = launcher.starting
+      failures = (await connectState(includeTree)) ? 0 : failures + 1
+    }
+  } finally {
+    if (following === targetVisit) following = null
   }
+}
+
+// Stops this conversation's launch from waiting (an install shared with others goes on).
+async function cancelLaunch() {
+  if (!codenomad.viewport) return
+  try {
+    await codenomad.viewport.input({ integration: INTEGRATION, kind: "cancel_launch" })
+  } catch (_) {
+    // The next state read shows where it stands.
+  }
+  await refresh(false)
 }
 
 async function refresh(includeTree) {
@@ -553,9 +572,15 @@ function renderLauncher() {
           : label("Starting USD RTX…", "Démarrage d'USD RTX…"),
       ),
     )
-    if (!launching) {
-      children.push(ui.button(label("Refresh", "Actualiser"), { onPress: () => void refresh(false) }))
-    }
+    children.push(
+      ui.row(
+        { gap: 6 },
+        compact([
+          ui.button(label("Cancel", "Annuler"), { onPress: () => void cancelLaunch() }),
+          launching ? null : ui.button(label("Refresh", "Actualiser"), { onPress: () => void refresh(false) }),
+        ]),
+      ),
+    )
     return ui.col({ gap: 6, pad: 12 }, children)
   }
 

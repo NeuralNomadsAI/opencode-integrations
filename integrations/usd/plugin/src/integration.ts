@@ -417,6 +417,11 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
           await callBoundViewport("context", { sessionID, expected_offer_id: launched.offerID }, budget),
         )
       }
+      if (rec.kind === "cancel_launch") {
+        if (!sessionID || !(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
+        launcher.cancel(sessionID)
+        return { status: "unavailable", ...launcher.statusFor(sessionID, locationDir()) }
+      }
       if (rec.kind === "attach_offer") {
         const offerID = typeof rec.offer_id === "string" ? rec.offer_id : ""
         if (!sessionID || !offerID) return { status: "unavailable" }
