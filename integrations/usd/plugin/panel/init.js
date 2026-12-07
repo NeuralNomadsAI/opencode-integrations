@@ -50,7 +50,7 @@ async function connectState(includeTree) {
         tree = next.tree
       }
       if (!directActive) {
-        await codenomad.viewport.frame({ integration: INTEGRATION })
+        await fetchFrame(next)
       }
     } else {
       state = null
@@ -70,6 +70,15 @@ async function connectState(includeTree) {
   }
 }
 
+// An RPC frame comes from the host the toolbar describes, or not at all.
+function fetchFrame(shown) {
+  if (!shown) return
+  const req = { integration: INTEGRATION }
+  if (shown.offer_id) req.expected_offer_id = shown.offer_id
+  if (shown.instance_id) req.expected_instance_id = shown.instance_id
+  return codenomad.viewport.frame(req)
+}
+
 async function sendInput(payload, wantRemoteState) {
   // Without a verified state for this conversation there is no host to drive.
   if (!codenomad.viewport || !state) return
@@ -83,6 +92,7 @@ async function sendInput(payload, wantRemoteState) {
     }
     const targetVisit = visit
     const sentTo = state
+    const seqAtSend = stateSeq
     const res = await codenomad.viewport.input(req)
     // The conversation changed meanwhile: its panel refreshes when shown.
     if (visit !== targetVisit) return
@@ -96,16 +106,17 @@ async function sendInput(payload, wantRemoteState) {
         await connectState(inspectorOpen)
       } else {
         // A camera move answers with the host's new state (camera mode included): keep it while the panel still
-        // shows that same host.
+        // shows that same host and has read no newer state since.
         if (
           state &&
           typeof res.revision === "number" &&
           state.offer_id === sentTo.offer_id &&
-          state.instance_id === sentTo.instance_id
+          state.instance_id === sentTo.instance_id &&
+          stateSeq === seqAtSend
         ) {
           state = Object.assign({ offer_id: state.offer_id, instance_id: state.instance_id }, res)
         }
-        await codenomad.viewport.frame({ integration: INTEGRATION })
+        await fetchFrame(state)
       }
     } else {
       await connectState(inspectorOpen)
@@ -236,7 +247,7 @@ async function launchEngine(opts) {
       directActive = false
       await followLaunch(inspectorOpen, targetVisit)
     } else {
-      await connectState(inspectorOpen)
+      await refresh(inspectorOpen)
     }
   } catch (err) {
     if (visit === targetVisit) {
