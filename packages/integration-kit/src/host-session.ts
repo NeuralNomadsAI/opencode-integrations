@@ -50,6 +50,8 @@ export type HostSessionOptions = {
   hostError: (error: unknown) => Error
   // Offers currently reserved by an in-flight private launch must not be auto-attached by other conversations.
   isReserved?: (offerID: string) => boolean
+  // A conversation launching its own application auto-attaches nothing meanwhile (checked at the attach itself).
+  isLaunching?: (sessionID: string) => boolean
 }
 
 export function createHostSession(options: HostSessionOptions) {
@@ -203,6 +205,7 @@ export function createHostSession(options: HostSessionOptions) {
         only.protocol === "ok" &&
         !heldElsewhere(only.offerID, context.sessionID) &&
         !options.isReserved?.(only.offerID) &&
+        !options.isLaunching?.(context.sessionID) &&
         registry.current(authority)
       ) {
         if (registry.attach(only.offerID, context.sessionID).outcome === "attached") {
