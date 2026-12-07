@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { closeSync, type Dirent, existsSync, openSync, readdirSync, statSync } from "node:fs"
+import { closeSync, type Dirent, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs"
 import { extname, isAbsolute, join, relative, resolve } from "node:path"
 
 import {
@@ -18,6 +18,19 @@ const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", "build", ".
 const MAX_SCENE_SCAN_DEPTH = 4
 const MAX_SCENES = 24
 const ALREADY_STARTING = "USD RTX is already starting another scene."
+
+// Text (`#usda`), crate (`PXR-USDC`) or package (zip): the formats a .usd* file may hold. Throws if unreadable.
+function hasUsdHeader(path: string): boolean {
+  const fd = openSync(path, "r")
+  try {
+    const head = Buffer.alloc(8)
+    const read = readSync(fd, head, 0, 8, 0)
+    const text = head.subarray(0, read).toString("latin1")
+    return text.startsWith("#usda") || text.startsWith("PXR-USDC") || text.startsWith("PK\x03\x04")
+  } finally {
+    closeSync(fd)
+  }
+}
 const STARTUP_TIMEOUT_MS = 35_000
 const SHUTDOWN_RPC_TIMEOUT_MS = 3_000
 
@@ -188,10 +201,10 @@ export function createUsdLauncher(deps: {
     if (running) {
       // The same request joins it; another scene must wait for it rather than be reported as opened.
       if (launchRequests.get(input.sessionID) === request) return running
-      // Kept as the conversation's error, so the panel still shows it while the first launch goes on.
-      lastError.set(input.sessionID, ALREADY_STARTING)
-      const error = ALREADY_STARTING
-      return Promise.resolve({ ok: false, error })
+      // Kept as the conversation's error, so the panel still shows it while the first launch goes on; never over
+      // that launch's own error.
+      if (!lastError.has(input.sessionID)) lastError.set(input.sessionID, ALREADY_STARTING)
+      return Promise.resolve({ ok: false, error: ALREADY_STARTING })
     }
     launchRequests.set(input.sessionID, request)
     // Stop cancels this launch, wherever it stands; the panel's Cancel names it by its ID.
@@ -253,13 +266,14 @@ export function createUsdLauncher(deps: {
         ? explicit
         : resolve(projectDir || process.cwd(), explicit)
       : ""
-    // One stat, then an actual open of an existing file (metadata alone does not prove its contents readable): a
-    // file removed meanwhile reads as missing, an unreadable or malformed path as a problem, before any download.
+    // One stat, then the header of an existing file is read (metadata alone proves nothing, and a Git LFS pointer
+    // is not a scene): a file removed meanwhile reads as missing, an unreadable path or a non-USD file as a problem,
+    // before any download.
     let found: ReturnType<typeof statSync> | undefined
     let unreadable = false
     try {
       found = explicitPath ? statSync(explicitPath, { throwIfNoEntry: false }) : undefined
-      if (found?.isFile()) closeSync(openSync(explicitPath, "r"))
+      if (found?.isFile()) unreadable = !hasUsdHeader(explicitPath)
     } catch {
       unreadable = true
     }
@@ -268,7 +282,7 @@ export function createUsdLauncher(deps: {
       : !USD_EXTENSIONS.has(extname(explicitPath).toLowerCase())
         ? "Scene path must end with .usd, .usda, .usdc or .usdz."
         : unreadable
-          ? "Selected USD scene path cannot be read."
+          ? "Selected USD scene cannot be read as USD (unreadable, or not a USD file such as a Git LFS pointer)."
           : found && !found.isFile()
             ? "Selected USD scene is not a file."
             : !found && !input.createNew
