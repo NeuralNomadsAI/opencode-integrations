@@ -281,12 +281,13 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
     try {
       const held = await ticket(context)
       const out = await callHost(context, "context", { session_id: sessionID, ...params }, 10_000, held)
+      // The answer hands out the stream endpoint: after the host replied, the conversation must still own its
+      // location and, checked last with nothing awaited after it, still be bound to that exact host.
+      if (!(await verifyOwnership(sessionID, context.signal))) return { status: "unavailable" }
       const current = registry.binding(sessionID)
       if (!current || current.offerID !== held.bound.offerID || current.scriptHandle !== held.bound.scriptHandle) {
         return { status: "unavailable" }
       }
-      // The answer hands out the stream endpoint: the conversation must still own it after the host replied.
-      if (!(await verifyOwnership(sessionID, context.signal))) return { status: "unavailable" }
       recordInstanceId(held.bound.offerID, out)
       return tagState(held.bound.offerID, out)
     } catch {
@@ -325,11 +326,11 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         { signal: callSignal, timeoutMs: 10_000 },
       )
       if (method === "context") {
+        if (!(await verifyOwnership(sessionID, callSignal))) return { status: "unavailable" }
         const current = registry.binding(sessionID)
         if (!current || current.offerID !== bound.offerID || current.scriptHandle !== bound.scriptHandle) {
           return { status: "unavailable" }
         }
-        if (!(await verifyOwnership(sessionID, callSignal))) return { status: "unavailable" }
         recordInstanceId(bound.offerID, out)
         return tagState(bound.offerID, out)
       }
@@ -368,11 +369,11 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         const live = (await readViewportState(input, budget)) as { status?: unknown } | null
         if (live && live.status !== "unavailable") return live
       }
+      // Taken with nothing awaited since the read decision: a launch ending during the check below still reports
+      // `starting`, so the panel asks again instead of stopping on the launcher.
+      const status = launcher.statusFor(sessionID, locationDir())
       if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
-      return {
-        status: "unavailable",
-        ...launcher.statusFor(sessionID, locationDir()),
-      }
+      return { status: "unavailable", ...status }
     },
     viewportFrame: (input, context) => callBoundViewport("viewport_frame", input, context?.signal),
     viewportInput: async (input, context) => {

@@ -560,7 +560,7 @@ module.exports = {
   render() {
     if (discoveredSession !== ctx?.sessionId) {
       discoveredSession = ctx?.sessionId
-      void refresh(false)
+      void refresh(inspectorOpen)
     }
     const wide = !!(ctx && (ctx.wide || ctx.layout === "floating"))
     const aspect =
