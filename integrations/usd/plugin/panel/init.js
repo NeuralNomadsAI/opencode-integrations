@@ -50,7 +50,10 @@ async function connectState(includeTree) {
       // The stream may have pushed a newer state of this host before this reply was handled.
       const pushed = earlyPush?.visit === visit ? earlyPush.state : null
       earlyPush = null
-      if (pushed?.instance_id && pushed.instance_id === next.instance_id && pushed.revision > next.revision) {
+      const newer =
+        pushed &&
+        (pushed.revision > next.revision || (pushed.revision === next.revision && pushed.frame_seq > next.frame_seq))
+      if (newer && pushed.instance_id && pushed.instance_id === next.instance_id) {
         state = Object.assign({ offer_id: next.offer_id }, pushed)
       }
       if (Array.isArray(next.tree)) {

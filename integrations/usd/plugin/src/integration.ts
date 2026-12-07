@@ -393,11 +393,15 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
           verifyOwnership: () => verifyOwnership(sessionID),
         })
         const budget = panelBudget(context?.signal)
-        if (!(await launcher.waitForLaunch(sessionID, LAUNCH_WAIT_MS, budget))) {
+        // This request's own answer (a refusal comes at once), or the conversation's launch still running.
+        const launched = await Promise.race([
+          launch,
+          launcher.waitForLaunch(sessionID, LAUNCH_WAIT_MS, budget).then(() => null),
+        ])
+        if (!launched) {
           if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
           return { status: "unavailable", ...launcher.statusFor(sessionID, projectDir) }
         }
-        const launched = await launch
         if (!launched.ok) {
           if (!(await verifyOwnership(sessionID, context?.signal))) return { status: "unavailable" }
           return {

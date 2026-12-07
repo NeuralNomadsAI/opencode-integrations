@@ -393,7 +393,8 @@ export function createUsdLauncher(deps: {
         killChild()
         throw new Error(`Failed to attach usd-previs (${attached.outcome}).`)
       }
-      await rememberAttachment(sessionID)
+      // Stored for restarts without holding the launch open: the engine is attached already.
+      void rememberAttachment(sessionID).catch(() => {})
       return { ok: true, offerID, scenePath }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
