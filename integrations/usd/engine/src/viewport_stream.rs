@@ -87,13 +87,11 @@ enum InputCmd {
         max_samples: Option<u32>,
     },
     Refresh,
-    Stop,
 }
 
 pub async fn start_viewport_stream(
     engine: EngineHandle,
     events_tx: broadcast::Sender<HostEvent>,
-    shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<DirectStreamInfo> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -124,10 +122,9 @@ pub async fn start_viewport_stream(
                     let eng = engine.clone();
                     let ev = events_tx.clone();
                     let tok = shared_token.clone();
-                    let stx = shutdown_tx.clone();
                     let shut = shutdown_rx.clone();
                     tokio::spawn(async move {
-                        let _ = handle_client(stream, eng, ev, tok, stx, shut).await;
+                        let _ = handle_client(stream, eng, ev, tok, shut).await;
                     });
                 }
             }
@@ -198,7 +195,6 @@ async fn handle_client(
     engine: EngineHandle,
     events_tx: broadcast::Sender<HostEvent>,
     expected_token: Arc<String>,
-    shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
@@ -423,11 +419,6 @@ async fn handle_client(
                                 }
                                 state_dirty = true;
                             }
-                        }
-                        InputCmd::Stop => {
-                            let _ = shutdown_tx.send(true);
-                            reader_task.abort();
-                            return Ok(());
                         }
                     }
                 }

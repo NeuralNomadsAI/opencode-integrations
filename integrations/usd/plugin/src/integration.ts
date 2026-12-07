@@ -48,6 +48,18 @@ export const PERMISSIONS = {
 } as const
 
 const MAX_TEXT = 100_000
+// Rune sends only these view-only kinds over the engine's direct stream; everything else uses verified RPC.
+const DIRECT_INPUTS = [
+  "orbit",
+  "pan",
+  "zoom",
+  "pick",
+  "camera_preset",
+  "return_to_agent",
+  "toggle_before",
+  "set_time",
+  "refresh",
+]
 
 const HINTS: Record<string, string> = {
   stale_handle: "The attached usd-previs instance changed: call usd_hosts to see available USD scenes.",
@@ -198,12 +210,25 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
   }
 
   const recordInstanceId = (offerID: string, value: unknown) => {
+    const live = new Set(registry.hosts().offers.map((offer) => offer.offerID))
+    for (const id of offerInstanceIds.keys()) if (!live.has(id)) offerInstanceIds.delete(id)
     if (value && typeof value === "object") {
       const instanceID = (value as { instance_id?: unknown }).instance_id
       if (typeof instanceID === "string" && instanceID) {
         offerInstanceIds.set(offerID, instanceID)
       }
     }
+  }
+
+  // Tags a host state with the answering offer and limits the direct stream to view-only inputs: lifecycle and
+  // scene edits always go through this plugin's verified binding.
+  const tagState = (offerID: string, out: unknown) => {
+    if (!out || typeof out !== "object") return out
+    const state: Record<string, unknown> = { ...(out as Record<string, unknown>), offer_id: offerID }
+    if (state.direct_stream && typeof state.direct_stream === "object") {
+      state.direct_stream = { ...(state.direct_stream as Record<string, unknown>), inputs: DIRECT_INPUTS }
+    }
+    return state
   }
 
   const matchesExpectedHost = (offerID: string, expectedOfferID: unknown, expectedInstanceID: unknown) => {
@@ -244,9 +269,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
         return { status: "unavailable" }
       }
       recordInstanceId(held.bound.offerID, out)
-      return out && typeof out === "object"
-        ? { ...(out as Record<string, unknown>), offer_id: held.bound.offerID }
-        : out
+      return tagState(held.bound.offerID, out)
     } catch {
       return { status: "unavailable" }
     }
@@ -288,7 +311,7 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
           return { status: "unavailable" }
         }
         recordInstanceId(bound.offerID, out)
-        return out && typeof out === "object" ? { ...(out as Record<string, unknown>), offer_id: bound.offerID } : out
+        return tagState(bound.offerID, out)
       }
       return out
     } catch {

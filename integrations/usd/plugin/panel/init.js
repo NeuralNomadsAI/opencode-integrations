@@ -156,15 +156,16 @@ if (codenomad.viewport?.changed) {
   codenomad.viewport.changed.Connect((ev) => {
     if (ev?.integration && ev.integration !== INTEGRATION) return
     if (ev?.state && typeof ev.state === "object") {
-      const prevRev = state?.revision
-      const prevInstanceId = state?.instance_id
-      const sameInstance = !ev.state.instance_id || !prevInstanceId || ev.state.instance_id === prevInstanceId
-      const prevOfferId = sameInstance ? state?.offer_id : undefined
-      state = Object.assign(prevOfferId && !ev.state.offer_id ? { offer_id: prevOfferId } : {}, ev.state)
-      directActive = true
-      if (!sameInstance || (inspectorOpen && prevRev !== state.revision)) {
-        void connectState(inspectorOpen)
+      // Pushed states only refresh a host this conversation's verified state already names: a late event from a
+      // previous host never restores its controls.
+      if (!state || !ev.state.instance_id || ev.state.instance_id !== state.instance_id) {
+        if (state) void connectState(inspectorOpen)
+        return
       }
+      const prevRev = state.revision
+      state = Object.assign({ offer_id: state.offer_id }, ev.state)
+      directActive = true
+      if (inspectorOpen && prevRev !== state.revision) void connectState(inspectorOpen)
       return
     }
     void connectState(inspectorOpen)
@@ -216,26 +217,11 @@ async function attachOffer(offerId) {
 async function stopEngine() {
   if (!codenomad.viewport) return
   const targetSession = ctx?.sessionId
-  const targetOfferId = state?.offer_id
-  const targetInstanceId = state?.instance_id
   try {
-    // Verify live plugin binding first so a stale direct-stream socket never shuts down a detached or replaced host.
-    const live = await codenomad.viewport.state({ integration: INTEGRATION })
-    if (ctx?.sessionId !== targetSession) return
-    if (!live || live.status === "unavailable") {
-      await connectState(false)
-      return
-    }
-    if (
-      (targetOfferId && live.offer_id && live.offer_id !== targetOfferId) ||
-      (targetInstanceId && live.instance_id && live.instance_id !== targetInstanceId)
-    ) {
-      await connectState(inspectorOpen)
-      return
-    }
+    // Stop is never a direct-stream input: the plugin checks this conversation's binding and the expected host.
     const req = { integration: INTEGRATION, kind: "stop" }
-    if (live.offer_id || targetOfferId) req.expected_offer_id = live.offer_id || targetOfferId
-    if (live.instance_id || targetInstanceId) req.expected_instance_id = live.instance_id || targetInstanceId
+    if (state?.offer_id) req.expected_offer_id = state.offer_id
+    if (state?.instance_id) req.expected_instance_id = state.instance_id
     await codenomad.viewport.input(req)
   } catch (_) {
     // Ignore transient disconnect while process exits.

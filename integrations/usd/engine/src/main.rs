@@ -218,7 +218,6 @@ fn main() -> Result<()> {
                 let direct_info = viewport_stream::start_viewport_stream(
                     engine.clone(),
                     events_tx.clone(),
-                    shutdown_tx.clone(),
                     shutdown_rx.clone(),
                 )
                 .await?;

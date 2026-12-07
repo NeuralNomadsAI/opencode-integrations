@@ -83,11 +83,19 @@ function chooseNewScenePath(projectDir: string | undefined, env: NodeJS.ProcessE
 }
 
 const LAUNCHING_KEYS_SYMBOL = Symbol.for("neuralnomads.usd.launchingKeys")
+const STOPPING_OFFERS_SYMBOL = Symbol.for("neuralnomads.usd.stoppingOffers")
+const STOPPING_RESERVE_MS = 15_000
 
 function sharedLaunchingKeys(): Set<string> {
   const store = globalThis as unknown as Record<symbol, Set<string> | undefined>
   store[LAUNCHING_KEYS_SYMBOL] ??= new Set<string>()
   return store[LAUNCHING_KEYS_SYMBOL]
+}
+
+function sharedStoppingOffers(): Map<string, number> {
+  const store = globalThis as unknown as Record<symbol, Map<string, number> | undefined>
+  store[STOPPING_OFFERS_SYMBOL] ??= new Map<string, number>()
+  return store[STOPPING_OFFERS_SYMBOL]
 }
 
 export function createUsdLauncher(deps: {
@@ -102,10 +110,22 @@ export function createUsdLauncher(deps: {
   const starting = new Set<string>()
   const lastError = new Map<string, string>()
   const launchingKeys = sharedLaunchingKeys()
+  const stoppingOffers = sharedStoppingOffers()
   let disposed = false
   const disposeController = new AbortController()
 
+  const pruneStopping = () => {
+    if (stoppingOffers.size === 0) return
+    const now = Date.now()
+    const live = new Set(registry.hosts().offers.map((offer) => offer.offerID))
+    for (const [id, until] of stoppingOffers) {
+      if (!live.has(id) || now >= until) stoppingOffers.delete(id)
+    }
+  }
+
   const isReservedOffer = (offerID: string): boolean => {
+    pruneStopping()
+    if (stoppingOffers.has(offerID)) return true
     for (const key of launchingKeys) {
       if (offerForKey(key) === offerID) return true
     }
@@ -187,6 +207,7 @@ export function createUsdLauncher(deps: {
 
     starting.add(sessionID)
     lastError.delete(sessionID)
+    const before = registry.binding(sessionID)
 
     const offerKey = `usd-managed-${randomBytes(8).toString("hex")}`
     launchingKeys.add(offerKey)
@@ -302,6 +323,11 @@ export function createUsdLauncher(deps: {
         killChild()
         throw new Error("Launch cancelled or conversation ownership changed.")
       }
+      const now = registry.binding(sessionID)
+      if (now?.offerID !== before?.offerID || now?.scriptHandle !== before?.scriptHandle) {
+        killChild()
+        throw new Error("Another USD RTX host was attached while this one was starting.")
+      }
 
       const attached = registry.attach(offerID, sessionID, true)
       if (attached.outcome !== "attached") {
@@ -331,6 +357,8 @@ export function createUsdLauncher(deps: {
     }
     const targetOfferID = bound?.offerID ?? expectedOfferID
     if (bound) {
+      // Keep the stopping host out of auto-attach and the offer list until its offer is withdrawn.
+      stoppingOffers.set(bound.offerID, Date.now() + STOPPING_RESERVE_MS)
       await requestHost(
         bound.endpoint,
         "shutdown",

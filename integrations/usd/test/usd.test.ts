@@ -267,7 +267,13 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
         background: false,
       },
       methods: {
-        context: () => ({ instance_id: instanceID, document: doc, revision: 1, camera_mode: "agent" }),
+        context: () => ({
+          instance_id: instanceID,
+          document: doc,
+          revision: 1,
+          camera_mode: "agent",
+          direct_stream: { port: 1, token: "t" },
+        }),
         viewport_input: () => {
           onInput?.()
           return { camera_mode: "user", revision: 1 }
@@ -284,6 +290,7 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
   const host2 = await makeHost("alt.usda", "usd_host_2", () => {
     host2Inputs += 1
   })
+  const host3 = await makeHost("set.usda", "usd_host_3")
   const plugin = await loadPlugin()
   try {
     mkdirSync(join(project, "scenes"), { recursive: true })
@@ -308,10 +315,16 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
       document: string
       offer_id: string
       instance_id: string
+      direct_stream: { inputs: string[] }
     }
     assert.equal(autoAttached.document, "hero.usda")
     assert.ok(autoAttached.offer_id)
     assert.equal(autoAttached.instance_id, "usd_host_1")
+    // Lifecycle and scene edits never travel over the unverified direct stream.
+    assert.ok(autoAttached.direct_stream.inputs.includes("orbit"))
+    for (const kind of ["stop", "launch", "attach_offer", "undo", "redo", "settings", "focus", "open_scene"]) {
+      assert.ok(!autoAttached.direct_stream.inputs.includes(kind), kind)
+    }
 
     const stopped = (await plugin.rpc("viewportInput", {
       sessionID: "ses_test",
@@ -322,6 +335,14 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
     assert.equal(stopped.status, "unavailable")
     assert.equal(shutdownCalled, true)
 
+    // A refresh right after Stop never re-attaches the stopping host while its offer is still advertised.
+    const afterStop = (await plugin.rpc("viewportState", { sessionID: "ses_test" })) as {
+      status: string
+      offers: unknown[]
+    }
+    assert.equal(afterStop.status, "unavailable")
+    assert.deepEqual(afterStop.offers, [])
+
     // Commands on an unbound session must never silently auto-attach a free offer.
     const unboundCmd = (await plugin.rpc("viewportInput", {
       sessionID: "ses_other",
@@ -331,13 +352,13 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
     assert.equal(host1Inputs, 0)
     assert.equal(host2Inputs, 0)
 
-    // Multiple free offers (host is still registered after stop detached ses_test): panel stays idle and lists both.
+    // Multiple free offers (the stopping host stays hidden): panel stays idle and lists both.
     assert.deepEqual(
       await plugin.rpc(
         "advertise",
-        announcement(host.endpoint, host.scriptHandle, { label: "hero.usda", offer_key: "usd-1" }),
+        announcement(host3.endpoint, host3.scriptHandle, { label: "set.usda", offer_key: "usd-3" }),
       ),
-      { outcome: "renewed" },
+      { outcome: "accepted" },
     )
     assert.deepEqual(
       await plugin.rpc(
@@ -398,6 +419,7 @@ it("auto-attaches the only free host when opening the panel, never auto-attaches
     await plugin.cleanup()
     await host.close()
     await host2.close()
+    await host3.close()
     rmSync(project, { recursive: true, force: true })
   }
 })
