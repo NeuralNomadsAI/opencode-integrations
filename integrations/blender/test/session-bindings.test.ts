@@ -266,7 +266,8 @@ describe("Blender permission fencing", () => {
     try {
       retire = () => f.loaded.registry.retire()
       f.loaded.registry.attach(f.offerID, "ses_a")
-      await assert.rejects(f.loaded.tool("blender_execute_code", { code: "pass" }, "ses_a"), /changed/)
+      // Refused at the ticket's own re-read (unverifiable) or at the permission re-check (changed): never sent.
+      await assert.rejects(f.loaded.tool("blender_execute_code", { code: "pass" }, "ses_a"), /changed|unverifiable/)
       assert.equal(reads, 2)
       assert.deepEqual(
         f.host.requests.map((request) => request.method),

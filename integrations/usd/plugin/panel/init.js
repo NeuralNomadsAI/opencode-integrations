@@ -14,7 +14,10 @@ let tree = []
 let settingsOpen = false
 let inspectorOpen = false
 let selectedPrim = null
-let refreshing = false
+let stateSeq = 0
+// Bumped on each conversation switch: a reply from an earlier visit (even of the same conversation) is ignored.
+let visit = 0
+let earlyPush = null
 let dragging = false
 let dragMode = "orbit"
 
@@ -31,22 +34,33 @@ function label(en, fr) {
 }
 
 async function connectState(includeTree) {
-  if (refreshing || !codenomad.viewport) return
-  refreshing = true
+  if (!codenomad.viewport) return
+  const seq = ++stateSeq
+  const targetVisit = visit
   try {
     const next = await codenomad.viewport.state({
       integration: INTEGRATION,
       include_tree: !!includeTree,
     })
+    if (seq !== stateSeq || visit !== targetVisit) return
     if (next && next.status !== "unavailable") {
       state = next
       launcher.error = null
       directActive = !!(next.direct_stream || next.direct_shm)
+      // The stream may have pushed a newer state of this host before this reply was handled.
+      const pushed = earlyPush?.visit === visit ? earlyPush.state : null
+      earlyPush = null
+      const newer =
+        pushed &&
+        (pushed.revision > next.revision || (pushed.revision === next.revision && pushed.frame_seq > next.frame_seq))
+      if (newer && pushed.instance_id && pushed.instance_id === next.instance_id) {
+        state = Object.assign({ offer_id: next.offer_id }, pushed)
+      }
       if (Array.isArray(next.tree)) {
         tree = next.tree
       }
       if (!directActive) {
-        await codenomad.viewport.frame({ integration: INTEGRATION })
+        await fetchFrame(next)
       }
     } else {
       state = null
@@ -63,15 +77,35 @@ async function connectState(includeTree) {
     }
   } catch (_) {
     // Keep last known state on transient hiccup.
-  } finally {
-    refreshing = false
   }
 }
 
+// An RPC frame comes from the host the toolbar describes, or not at all.
+function fetchFrame(shown) {
+  if (!shown) return
+  const req = { integration: INTEGRATION }
+  if (shown.offer_id) req.expected_offer_id = shown.offer_id
+  if (shown.instance_id) req.expected_instance_id = shown.instance_id
+  return codenomad.viewport.frame(req)
+}
+
 async function sendInput(payload, wantRemoteState) {
-  if (!codenomad.viewport) return
+  // Without a verified state for this conversation there is no host to drive.
+  if (!codenomad.viewport || !state) return
   try {
-    const res = await codenomad.viewport.input(Object.assign({ integration: INTEGRATION }, payload))
+    const req = Object.assign({ integration: INTEGRATION }, payload)
+    if (state?.offer_id && !req.expected_offer_id) {
+      req.expected_offer_id = state.offer_id
+    }
+    if (state?.instance_id && !req.expected_instance_id) {
+      req.expected_instance_id = state.instance_id
+    }
+    const targetVisit = visit
+    const sentTo = state
+    const seqAtSend = stateSeq
+    const res = await codenomad.viewport.input(req)
+    // The conversation changed meanwhile: its panel refreshes when shown.
+    if (visit !== targetVisit) return
     if (res?.direct) {
       // Direct native binary stream pushes frames and state asynchronously with zero HTTP overhead.
       directActive = true
@@ -81,8 +115,21 @@ async function sendInput(payload, wantRemoteState) {
       if (wantRemoteState) {
         await connectState(inspectorOpen)
       } else {
-        await codenomad.viewport.frame({ integration: INTEGRATION })
+        // A camera move answers with the host's new state (camera mode included): keep it while the panel still
+        // shows that same host and has read no newer state since.
+        if (
+          state &&
+          typeof res.revision === "number" &&
+          state.offer_id === sentTo.offer_id &&
+          state.instance_id === sentTo.instance_id &&
+          stateSeq === seqAtSend
+        ) {
+          state = Object.assign({ offer_id: state.offer_id, instance_id: state.instance_id }, res)
+        }
+        await fetchFrame(state)
       }
+    } else {
+      await connectState(inspectorOpen)
     }
   } catch (_) {
     // Ignore transient errors while host reloads.
@@ -127,11 +174,21 @@ function handlePick(ev) {
   }
 }
 
+// Rune keeps enabled panels running while hidden; only a shown panel (render) asks for its conversation's host,
+// since that first ask may attach the sole free one.
+let discoveredSession
 codenomad.contextChanged.Connect((next) => {
   const prevSession = ctx?.sessionId
   ctx = next || ctx
   if (ctx.sessionId !== prevSession) {
-    void connectState(inspectorOpen)
+    visit += 1
+    state = null
+    launcher = { installed: launcher.installed, starting: false, error: null, offers: [], scenes: [] }
+    launching = false
+    directActive = false
+    tree = []
+    selectedPrim = null
+    discoveredSession = undefined
   }
 })
 
@@ -139,54 +196,92 @@ if (codenomad.viewport?.changed) {
   codenomad.viewport.changed.Connect((ev) => {
     if (ev?.integration && ev.integration !== INTEGRATION) return
     if (ev?.state && typeof ev.state === "object") {
-      const prevRev = state?.revision
-      state = ev.state
-      directActive = true
-      if (inspectorOpen && prevRev !== state.revision) {
-        void connectState(true)
+      // Pushed states only refresh a host this conversation's verified state already names: a late event from a
+      // previous host never restores its controls.
+      if (!state) {
+        // Kept until the verified state arrives, which decides whether it belongs to the same host.
+        earlyPush = { visit, state: ev.state }
+        return
       }
+      if (!ev.state.instance_id || ev.state.instance_id !== state.instance_id) {
+        void connectState(inspectorOpen)
+        return
+      }
+      const prevRev = state.revision
+      state = Object.assign({ offer_id: state.offer_id }, ev.state)
+      directActive = true
+      if (inspectorOpen && prevRev !== state.revision) void connectState(inspectorOpen)
       return
     }
     void connectState(inspectorOpen)
   })
 }
 
-void connectState(false)
-
 function updateSettings(patch) {
   void sendInput(Object.assign({ kind: "settings" }, patch), true)
+}
+
+// RTX can outlast one call: each state call waits for this conversation's launch, so this loop paces itself.
+// Reads once more after the launch ends, in case its first read did not answer in time.
+async function followLaunch(includeTree, targetVisit) {
+  let wasStarting = launcher.starting
+  for (let i = 0; i < 8 && !state && visit === targetVisit && (launcher.starting || wasStarting); i++) {
+    wasStarting = launcher.starting
+    await connectState(includeTree)
+  }
+}
+
+async function refresh(includeTree) {
+  const targetVisit = visit
+  await connectState(includeTree)
+  await followLaunch(includeTree, targetVisit)
 }
 
 async function launchEngine(opts) {
   if (launching || !codenomad.viewport) return
   launching = true
   launcher.error = null
+  const targetVisit = visit
   try {
     const res = await codenomad.viewport.input(Object.assign({ integration: INTEGRATION, kind: "launch" }, opts || {}))
-    if (res && res.status === "unavailable") {
+    if (visit !== targetVisit) return
+    // Neither starting nor failed (the engine is up but its first read did not answer): ask for the state.
+    if (res && res.status === "unavailable" && !res.starting && typeof res.error !== "string") {
+      await refresh(inspectorOpen)
+    } else if (res && res.status === "unavailable") {
+      const starting = !!res.starting && !res.error
       launcher = {
         installed: res.installed !== false,
-        starting: false,
-        error: typeof res.error === "string" ? res.error : label("Failed to start USD RTX.", "Échec du démarrage."),
+        starting,
+        error: starting
+          ? null
+          : typeof res.error === "string"
+            ? res.error
+            : label("Failed to start USD RTX.", "Échec du démarrage."),
         offers: Array.isArray(res.offers) ? res.offers : [],
         scenes: Array.isArray(res.scenes) ? res.scenes : [],
       }
       state = null
       directActive = false
+      await followLaunch(inspectorOpen, targetVisit)
     } else {
-      await connectState(inspectorOpen)
+      await refresh(inspectorOpen)
     }
   } catch (err) {
-    launcher.error = String(err?.message || err || label("Failed to start USD RTX.", "Échec du démarrage."))
+    if (visit === targetVisit) {
+      launcher.error = String(err?.message || err || label("Failed to start USD RTX.", "Échec du démarrage."))
+    }
   } finally {
-    launching = false
+    if (visit === targetVisit) launching = false
   }
 }
 
 async function attachOffer(offerId) {
   if (!codenomad.viewport || !offerId) return
+  const targetVisit = visit
   try {
     await codenomad.viewport.input({ integration: INTEGRATION, kind: "attach_offer", offer_id: offerId })
+    if (visit !== targetVisit) return
     await connectState(inspectorOpen)
   } catch (_) {
     // Ignore transient attach error.
@@ -195,11 +290,17 @@ async function attachOffer(offerId) {
 
 async function stopEngine() {
   if (!codenomad.viewport) return
+  const targetVisit = visit
   try {
-    await codenomad.viewport.input({ integration: INTEGRATION, kind: "stop" })
+    // Stop is never a direct-stream input: the plugin checks this conversation's binding and the expected host.
+    const req = { integration: INTEGRATION, kind: "stop" }
+    if (state?.offer_id) req.expected_offer_id = state.offer_id
+    if (state?.instance_id) req.expected_instance_id = state.instance_id
+    await codenomad.viewport.input(req)
   } catch (_) {
     // Ignore transient disconnect while process exits.
   }
+  if (visit !== targetVisit) return
   state = null
   directActive = false
   settingsOpen = false
@@ -434,6 +535,9 @@ function renderLauncher() {
 
   if (busy) {
     children.push(ui.text(label("Starting USD RTX…", "Démarrage d'USD RTX…")))
+    if (!launching) {
+      children.push(ui.button(label("Refresh", "Actualiser"), { onPress: () => void refresh(false) }))
+    }
     return ui.col({ gap: 6, pad: 12 }, children)
   }
 
@@ -453,7 +557,7 @@ function renderLauncher() {
     )
     children.push(
       ui.button(label("Refresh", "Actualiser"), {
-        onPress: () => void connectState(false),
+        onPress: () => void refresh(false),
       }),
     )
   } else {
@@ -463,7 +567,7 @@ function renderLauncher() {
           onPress: () => void launchEngine({ new_scene: true }),
         }),
         ui.button(label("Refresh", "Actualiser"), {
-          onPress: () => void connectState(false),
+          onPress: () => void refresh(false),
         }),
       ]),
     )
@@ -488,6 +592,10 @@ function renderLauncher() {
 
 module.exports = {
   render() {
+    if (discoveredSession !== ctx?.sessionId) {
+      discoveredSession = ctx?.sessionId
+      void refresh(inspectorOpen)
+    }
     const wide = !!(ctx && (ctx.wide || ctx.layout === "floating"))
     const aspect =
       state?.settings?.width && state?.settings?.height ? state.settings.width / state.settings.height : 16 / 9

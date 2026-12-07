@@ -3,15 +3,16 @@
 //! Wire protocol (127.0.0.1, TCP_NODELAY):
 //! - Client -> Host:
 //!   1. First line: `{"token":"<hex>"}\n`
-//!   2. Subsequent lines: NDJSON interactive commands (`orbit`, `pan`, `zoom`, `pick`, `settings`, ...)
+//!   2. Subsequent lines: NDJSON view-only commands (`orbit`, `pan`, `zoom`, `pick`, ...). Stop, scene edits
+//!      and settings go through the plugin's RPC, which checks the conversation's binding.
 //! - Host -> Client:
 //!   Length-prefixed binary packets: `[tag: u8][len: u32 LE][payload: len bytes]`
 //!   - `tag = 1` (`FRAME_RGBA8`): `[seq: u64 LE][w: u32 LE][h: u32 LE][acc: u32 LE][ms_x100: u32 LE][converged: u8][rgba]`
 //!   - `tag = 2` (`STATE_JSON`): UTF-8 JSON state snapshot
 
 use crate::camera::{CameraControlMode, CameraPreset, OrbitCamera};
-use crate::engine::{EngineHandle, RenderMode, RenderedFrame, SettingsPatch};
-use crate::link::{HostEvent, constant_time_eq, context_json, generate_hex_secret};
+use crate::engine::{EngineHandle, RenderedFrame};
+use crate::link::{HostEvent, constant_time_eq, context_json, generate_hex_secret, instance_id};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,6 +39,13 @@ struct Handshake {
 }
 
 #[derive(Deserialize, Debug)]
+struct StreamCommand {
+    expected_instance_id: Option<String>,
+    #[serde(flatten)]
+    cmd: InputCmd,
+}
+
+#[derive(Deserialize, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum InputCmd {
     Orbit {
@@ -60,24 +68,8 @@ enum InputCmd {
     },
     ReturnToAgent,
     ToggleBefore,
-    Undo,
-    Redo,
     SetTime {
         time_code: f64,
-    },
-    Focus {
-        prim_path: String,
-    },
-    Settings {
-        width: Option<u32>,
-        height: Option<u32>,
-        render_mode: Option<String>,
-        dlss_mode: Option<String>,
-        studio_light: Option<bool>,
-        exposure: Option<f64>,
-        focal_length_mm: Option<f64>,
-        denoiser: Option<bool>,
-        max_samples: Option<u32>,
     },
     Refresh,
 }
@@ -207,6 +199,7 @@ async fn handle_client(
     }
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InputCmd>();
+    let expected_id = instance_id();
     let reader_task = tokio::spawn(async move {
         let mut buf = Vec::with_capacity(512);
         loop {
@@ -217,8 +210,15 @@ async fn handle_client(
             if n == 0 || buf.len() > MAX_CMD_BYTES {
                 break;
             }
-            if let Ok(cmd) = serde_json::from_slice::<InputCmd>(&buf) {
-                if cmd_tx.send(cmd).is_err() {
+            if let Ok(env) = serde_json::from_slice::<StreamCommand>(&buf) {
+                if env
+                    .expected_instance_id
+                    .as_deref()
+                    .is_some_and(|id| id != expected_id)
+                {
+                    continue;
+                }
+                if cmd_tx.send(env.cmd).is_err() {
                     break;
                 }
             }
@@ -324,71 +324,9 @@ async fn handle_client(
                             }
                             state_dirty = true;
                         }
-                        InputCmd::Undo => {
-                            if engine.undo().await.is_ok() {
-                                if let Ok(s) = engine.snapshot().await {
-                                    cam = s.camera;
-                                    show_before = s.show_before;
-                                }
-                                if let Ok(f) = engine.latest_frame(false).await {
-                                    latest_frame = Some(f);
-                                }
-                                state_dirty = true;
-                            }
-                        }
-                        InputCmd::Redo => {
-                            if engine.redo().await.is_ok() {
-                                if let Ok(s) = engine.snapshot().await {
-                                    cam = s.camera;
-                                    show_before = s.show_before;
-                                }
-                                if let Ok(f) = engine.latest_frame(false).await {
-                                    latest_frame = Some(f);
-                                }
-                                state_dirty = true;
-                            }
-                        }
                         InputCmd::SetTime { time_code } => {
                             if engine.set_time(time_code).await.is_ok() {
                                 if let Ok(f) = engine.render(None, 1).await {
-                                    latest_frame = Some(f);
-                                }
-                                state_dirty = true;
-                            }
-                        }
-                        InputCmd::Focus { prim_path } => {
-                            let _ = engine.set_focus(Some(prim_path), None, None).await;
-                            if let Ok(f) = engine.latest_frame(false).await {
-                                latest_frame = Some(f);
-                            }
-                            state_dirty = true;
-                        }
-                        InputCmd::Settings {
-                            width,
-                            height,
-                            render_mode,
-                            dlss_mode,
-                            studio_light,
-                            exposure,
-                            focal_length_mm,
-                            denoiser,
-                            max_samples: req_samples,
-                        } => {
-                            let patch = SettingsPatch {
-                                width,
-                                height,
-                                render_mode: render_mode.as_deref().map(RenderMode::parse),
-                                dlss_mode,
-                                studio_light,
-                                exposure,
-                                focal_length_mm,
-                                denoiser,
-                                max_samples: req_samples,
-                            };
-                            if let Ok(s) = engine.update_settings(patch).await {
-                                cam = s.camera;
-                                max_samples = s.settings.max_samples;
-                                if let Ok(f) = engine.render(None, 2).await {
                                     latest_frame = Some(f);
                                 }
                                 state_dirty = true;

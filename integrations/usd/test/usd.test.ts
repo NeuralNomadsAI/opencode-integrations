@@ -251,26 +251,47 @@ it("installs usd-previs binary and NVIDIA runtime atomically and reports inspect
   }
 })
 
-it("lists project USD scenes, attaches live offers, and stops hosts via shutdown RPC", async () => {
+it("auto-attaches the only free host when opening the panel, never auto-attaches on commands, lists multiple offers, and stops via shutdown RPC", async () => {
   const project = mkdtempSync(join(tmpdir(), "usd-scenes-test-"))
   let shutdownCalled = false
-  const host = await startFakeHost({
-    hostVersion: readPackage().version,
-    appVersion: readPackage().version,
-    capabilities: {
-      methods: ["hello", "context", "shutdown"],
-      operations: [],
-      undo: "transactional",
-      background: false,
-    },
-    methods: {
-      context: () => ({ document: "hero.usda", revision: 1, camera_mode: "agent" }),
-      shutdown: () => {
-        shutdownCalled = true
-        return { status: "stopping" }
+  let host1Inputs = 0
+  let host2Inputs = 0
+  const makeHost = (doc: string, instanceID: string | undefined, onInput?: () => void) =>
+    startFakeHost({
+      hostVersion: readPackage().version,
+      appVersion: readPackage().version,
+      capabilities: {
+        methods: ["hello", "context", "viewport_input", "shutdown"],
+        operations: [],
+        undo: "transactional",
+        background: false,
       },
-    },
+      methods: {
+        context: () => ({
+          ...(instanceID ? { instance_id: instanceID } : {}),
+          document: doc,
+          revision: 1,
+          camera_mode: "agent",
+          direct_stream: { port: 1, token: "t" },
+        }),
+        viewport_input: () => {
+          onInput?.()
+          return { camera_mode: "user", revision: 1 }
+        },
+        shutdown: () => {
+          shutdownCalled = true
+          return { status: "stopping" }
+        },
+      },
+    })
+  const host = await makeHost("hero.usda", "usd_host_1", () => {
+    host1Inputs += 1
   })
+  const host2 = await makeHost("alt.usda", "usd_host_2", () => {
+    host2Inputs += 1
+  })
+  // Like a 0.1.1 engine: no instance_id.
+  const host3 = await makeHost("set.usda", undefined)
   const plugin = await loadPlugin()
   try {
     mkdirSync(join(project, "scenes"), { recursive: true })
@@ -285,33 +306,132 @@ it("lists project USD scenes, attaches live offers, and stops hosts via shutdown
       ["scenes/hero.usda"],
     )
 
-    assert.deepEqual(await plugin.rpc("advertise", announcement(host.endpoint, host.scriptHandle)), {
-      outcome: "accepted",
-    })
+    // Single free offer: opening the panel attaches it immediately without a prior tool call.
+    assert.deepEqual(
+      await plugin.rpc("advertise", announcement(host.endpoint, host.scriptHandle, { offer_key: "usd-1" })),
+      { outcome: "accepted" },
+    )
 
-    const idle = (await plugin.rpc("viewportState", { sessionID: "ses_panel" })) as {
+    const autoAttached = (await plugin.rpc("viewportState", { sessionID: "ses_test" })) as {
+      document: string
+      offer_id: string
+      instance_id: string
+      direct_stream: { inputs: string[] }
+    }
+    assert.equal(autoAttached.document, "hero.usda")
+    assert.ok(autoAttached.offer_id)
+    assert.equal(autoAttached.instance_id, "usd_host_1")
+    // Lifecycle and scene edits never travel over the unverified direct stream.
+    assert.ok(autoAttached.direct_stream.inputs.includes("orbit"))
+    for (const kind of ["stop", "launch", "attach_offer", "undo", "redo", "settings", "focus", "open_scene"]) {
+      assert.ok(!autoAttached.direct_stream.inputs.includes(kind), kind)
+    }
+
+    const stopped = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_test",
+      kind: "stop",
+      expected_offer_id: autoAttached.offer_id,
+      expected_instance_id: autoAttached.instance_id,
+    })) as { status: string }
+    assert.equal(stopped.status, "unavailable")
+    assert.equal(shutdownCalled, true)
+
+    // A refresh right after Stop never re-attaches the stopping host while its offer is still advertised.
+    const afterStop = (await plugin.rpc("viewportState", { sessionID: "ses_test" })) as {
+      status: string
+      offers: unknown[]
+    }
+    assert.equal(afterStop.status, "unavailable")
+    assert.deepEqual(afterStop.offers, [])
+
+    // Commands on an unbound session must never silently auto-attach a free offer.
+    const unboundCmd = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_other",
+      kind: "undo",
+    })) as { status: string }
+    assert.equal(unboundCmd.status, "unavailable")
+    assert.equal(host1Inputs, 0)
+    assert.equal(host2Inputs, 0)
+
+    // Multiple free offers (the stopping host stays hidden): panel stays idle and lists both.
+    assert.deepEqual(
+      await plugin.rpc(
+        "advertise",
+        announcement(host3.endpoint, host3.scriptHandle, { label: "set.usda", offer_key: "usd-3" }),
+      ),
+      { outcome: "accepted" },
+    )
+    assert.deepEqual(
+      await plugin.rpc(
+        "advertise",
+        announcement(host2.endpoint, host2.scriptHandle, { label: "alt.usda", offer_key: "usd-2" }),
+      ),
+      { outcome: "accepted" },
+    )
+
+    const idle = (await plugin.rpc("viewportState", { sessionID: "ses_other" })) as {
       status: string
       offers: Array<{ offerID: string; label: string }>
     }
     assert.equal(idle.status, "unavailable")
-    assert.equal(idle.offers.length, 1)
+    assert.equal(idle.offers.length, 2)
 
+    const altOffer = idle.offers.find((o) => o.label === "alt.usda")
+    assert.ok(altOffer)
     const attached = (await plugin.rpc("viewportInput", {
-      sessionID: "ses_panel",
+      sessionID: "ses_other",
       kind: "attach_offer",
-      offer_id: idle.offers[0]?.offerID,
-    })) as { document: string }
-    assert.equal(attached.document, "hero.usda")
+      offer_id: altOffer.offerID,
+    })) as { document: string; offer_id: string }
+    assert.equal(attached.document, "alt.usda")
+    assert.equal(attached.offer_id, altOffer.offerID)
 
-    const stopped = (await plugin.rpc("viewportInput", {
-      sessionID: "ses_panel",
-      kind: "stop",
+    // Commands carrying a stale expected_offer_id or expected_instance_id are rejected before reaching the new host.
+    const staleCmd = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_other",
+      kind: "undo",
+      expected_offer_id: autoAttached.offer_id,
     })) as { status: string }
-    assert.equal(stopped.status, "unavailable")
-    assert.equal(shutdownCalled, true)
+    assert.equal(staleCmd.status, "unavailable")
+    assert.equal(host2Inputs, 0)
+
+    const staleInstanceCmd = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_other",
+      kind: "undo",
+      expected_instance_id: "usd_host_1",
+    })) as { status: string }
+    assert.equal(staleInstanceCmd.status, "unavailable")
+    assert.equal(host2Inputs, 0)
+
+    // Unowned sessions never receive project scenes or host offers in viewportState fallback.
+    const foreign = (await plugin.rpc("viewportState", { sessionID: "ses_foreign" })) as Record<string, unknown>
+    assert.deepEqual(foreign, { status: "unavailable" })
+
+    // Bound session receives viewport_input when expected_offer_id and expected_instance_id match.
+    const boundCmd = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_other",
+      kind: "undo",
+      expected_offer_id: attached.offer_id,
+      expected_instance_id: "usd_host_2",
+    })) as { camera_mode: string }
+    assert.equal(boundCmd.camera_mode, "user")
+    assert.equal(host2Inputs, 1)
+
+    // Engines before 0.1.2 accept edits on their stream, so they never get one: RPC only.
+    const legacyOffer = idle.offers.find((o) => o.label === "set.usda")
+    assert.ok(legacyOffer)
+    const legacy = (await plugin.rpc("viewportInput", {
+      sessionID: "ses_test",
+      kind: "attach_offer",
+      offer_id: legacyOffer.offerID,
+    })) as Record<string, unknown>
+    assert.equal(legacy.document, "set.usda")
+    assert.equal(legacy.direct_stream, undefined)
   } finally {
     await plugin.cleanup()
     await host.close()
+    await host2.close()
+    await host3.close()
     rmSync(project, { recursive: true, force: true })
   }
 })

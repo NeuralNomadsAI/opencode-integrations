@@ -33,7 +33,7 @@ export type LaunchResult = { ok: true; offerID: string; scenePath: string } | { 
 
 type ManagedProcess = {
   child: ChildProcess
-  offerKey: string
+  sessionID: string
   scenePath: string
   offerID?: string
 }
@@ -71,52 +71,152 @@ export function listProjectScenes(projectDir: string | undefined): SceneOption[]
   return found
 }
 
+// New scene files being created by launches in this daemon, so two launches never pick the same one.
+const CREATING_SCENES_SYMBOL = Symbol.for("neuralnomads.usd.creatingScenes")
+
+function creatingScenes(): Set<string> {
+  const store = globalThis as unknown as Record<symbol, Set<string> | undefined>
+  store[CREATING_SCENES_SYMBOL] ??= new Set<string>()
+  return store[CREATING_SCENES_SYMBOL]
+}
+
 function chooseNewScenePath(projectDir: string | undefined, env: NodeJS.ProcessEnv): string {
   const baseDir = projectDir && existsSync(projectDir) ? projectDir : join(defaultDataDir(env), "scenes")
+  const free = (path: string) => !existsSync(path) && !creatingScenes().has(path)
   const first = join(baseDir, "scene.usda")
-  if (!existsSync(first)) return first
+  if (free(first)) return first
   for (let i = 2; i <= 99; i++) {
     const candidate = join(baseDir, `scene-${i}.usda`)
-    if (!existsSync(candidate)) return candidate
+    if (free(candidate)) return candidate
   }
-  return join(baseDir, `scene-${Date.now()}.usda`)
+  return join(baseDir, `scene-${Date.now()}-${randomBytes(3).toString("hex")}.usda`)
+}
+
+const LAUNCHING_KEYS_SYMBOL = Symbol.for("neuralnomads.usd.launchingKeys")
+const STOPPING_OFFERS_SYMBOL = Symbol.for("neuralnomads.usd.stoppingOffers")
+const STOPPING_RESERVE_MS = 15_000
+
+function sharedLaunchingKeys(): Set<string> {
+  const store = globalThis as unknown as Record<symbol, Set<string> | undefined>
+  store[LAUNCHING_KEYS_SYMBOL] ??= new Set<string>()
+  return store[LAUNCHING_KEYS_SYMBOL]
+}
+
+function sharedStoppingOffers(): Map<string, number> {
+  const store = globalThis as unknown as Record<symbol, Map<string, number> | undefined>
+  store[STOPPING_OFFERS_SYMBOL] ??= new Map<string, number>()
+  return store[STOPPING_OFFERS_SYMBOL]
 }
 
 export function createUsdLauncher(deps: {
   env: NodeJS.ProcessEnv
   registry: OfferRegistry
+  offerForKey: (offerKey: string) => string | null
   rememberAttachment: (sessionID: string) => Promise<void>
   forgetAttachment: (sessionID: string) => Promise<void>
 }) {
-  const { env, registry, rememberAttachment, forgetAttachment } = deps
+  const { env, registry, offerForKey, rememberAttachment, forgetAttachment } = deps
+  // Every spawned engine by its offer key, so a later launch never orphans an earlier one.
   const managed = new Map<string, ManagedProcess>()
-  const starting = new Set<string>()
+  const pending = new Map<string, Promise<LaunchResult>>()
+  const cancels = new Map<string, AbortController>()
+  const launchRequests = new Map<string, string>()
   const lastError = new Map<string, string>()
+  const launchingKeys = sharedLaunchingKeys()
+  const stoppingOffers = sharedStoppingOffers()
+  let disposed = false
+  const disposeController = new AbortController()
+
+  const pruneStopping = () => {
+    if (stoppingOffers.size === 0) return
+    const now = Date.now()
+    const live = new Set(registry.hosts().offers.map((offer) => offer.offerID))
+    for (const [id, until] of stoppingOffers) {
+      if (!live.has(id) || now >= until) stoppingOffers.delete(id)
+    }
+  }
+
+  const isReservedOffer = (offerID: string): boolean => {
+    pruneStopping()
+    if (stoppingOffers.has(offerID)) return true
+    for (const key of launchingKeys) {
+      if (offerForKey(key) === offerID) return true
+    }
+    return false
+  }
 
   const statusFor = (sessionID: string, projectDir: string | undefined): LauncherStatus => {
     const installed = inspectHost(env).kind === "found"
     const offers = registry
       .hosts()
-      .offers.filter((offer) => offer.protocol === "ok")
+      .offers.filter((offer) => offer.protocol === "ok" && !isReservedOffer(offer.offerID))
       .map((offer) => ({ offerID: offer.offerID, label: offer.label }))
     return {
       installed,
-      starting: starting.has(sessionID),
+      starting: pending.has(sessionID),
       error: lastError.get(sessionID) ?? null,
       offers,
       scenes: listProjectScenes(projectDir),
     }
   }
 
-  const start = async (input: {
+  type LaunchInput = {
     sessionID: string
     scenePath?: string
     createNew?: boolean
     projectDir?: string
-  }): Promise<LaunchResult> => {
-    const { sessionID, projectDir } = input
-    if (starting.has(sessionID)) {
-      return { ok: false, error: "USD RTX is already starting." }
+    signal?: AbortSignal
+    verifyOwnership?: () => Promise<boolean>
+  }
+
+  // A second launch for the same conversation joins the one in flight.
+  const start = (input: LaunchInput): Promise<LaunchResult> => {
+    const request = `${input.createNew === true}|${input.scenePath?.trim() ?? ""}`
+    const running = pending.get(input.sessionID)
+    if (running) {
+      // The same request joins it; another scene must wait for it rather than be reported as opened.
+      return launchRequests.get(input.sessionID) === request
+        ? running
+        : Promise.resolve({ ok: false, error: "USD RTX is already starting another scene." })
+    }
+    launchRequests.set(input.sessionID, request)
+    // Stop cancels this launch, wherever it stands.
+    const cancel = new AbortController()
+    cancels.set(input.sessionID, cancel)
+    const signal = input.signal ? AbortSignal.any([input.signal, cancel.signal]) : cancel.signal
+    const launch = launchOnce({ ...input, signal }).finally(() => {
+      pending.delete(input.sessionID)
+      cancels.delete(input.sessionID)
+      launchRequests.delete(input.sessionID)
+    })
+    pending.set(input.sessionID, launch)
+    return launch
+  }
+
+  // Waits at most `ms` for the conversation's launch; true when none is still running.
+  const waitForLaunch = async (sessionID: string, ms: number, signal?: AbortSignal): Promise<boolean> => {
+    const running = pending.get(sessionID)
+    if (!running) return true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
+    await Promise.race([
+      running,
+      new Promise<void>((done) => {
+        timer = setTimeout(done, ms)
+        onAbort = done
+        signal?.addEventListener("abort", onAbort, { once: true })
+      }),
+    ])
+    clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener("abort", onAbort)
+    return !pending.has(sessionID)
+  }
+
+  const launchOnce = async (input: LaunchInput): Promise<LaunchResult> => {
+    const { sessionID, projectDir, signal, verifyOwnership } = input
+    const effectiveSignal = signal ? AbortSignal.any([signal, disposeController.signal]) : disposeController.signal
+    if (disposed || effectiveSignal.aborted) {
+      return { ok: false, error: "Launch cancelled." }
     }
 
     const binary = resolveUsdPrevisBinary(env)
@@ -160,14 +260,26 @@ export function createUsdLauncher(deps: {
       }
     }
 
-    starting.add(sessionID)
     lastError.delete(sessionID)
+    const before = registry.binding(sessionID)
 
     const offerKey = `usd-managed-${randomBytes(8).toString("hex")}`
-    const beforeOffers = new Set(registry.hosts().offers.map((offer) => offer.offerID))
+    launchingKeys.add(offerKey)
+    const creating = createIfMissing ? scenePath : undefined
+    if (creating) creatingScenes().add(creating)
     const args = ["--scene", scenePath, ...(createIfMissing ? ["--create-if-missing"] : [])]
 
     try {
+      if (
+        disposed ||
+        effectiveSignal.aborted ||
+        (verifyOwnership && !(await verifyOwnership())) ||
+        disposed ||
+        effectiveSignal.aborted
+      ) {
+        throw new Error("Launch cancelled or conversation ownership changed.")
+      }
+
       const child = spawn(binary, args, {
         cwd: projectDir && existsSync(projectDir) ? projectDir : undefined,
         env: {
@@ -187,8 +299,21 @@ export function createUsdLauncher(deps: {
         stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000)
       })
 
-      const entry: ManagedProcess = { child, offerKey, scenePath }
-      managed.set(sessionID, entry)
+      const entry: ManagedProcess = { child, sessionID, scenePath }
+      managed.set(offerKey, entry)
+
+      const killChild = () => {
+        // A killed engine never withdraws an offer it already published: keep it unattachable until its
+        // lease (as long as this reserve) runs out.
+        const published = offerForKey(offerKey)
+        if (published) stoppingOffers.set(published, Date.now() + STOPPING_RESERVE_MS)
+        try {
+          child.kill()
+        } catch {
+          // Ignore cleanup failure.
+        }
+        managed.delete(offerKey)
+      }
 
       const offerID = await new Promise<string>((resolveOffer, rejectOffer) => {
         let settled = false
@@ -196,78 +321,137 @@ export function createUsdLauncher(deps: {
           if (settled) return
           settled = true
           clearTimeout(timer)
+          clearInterval(poll)
           unsubscribe()
           child.off("exit", onExit)
           child.off("error", onError)
+          effectiveSignal.removeEventListener("abort", onAbort)
           if (err) rejectOffer(err)
           else resolveOffer(id as string)
         }
 
         const check = () => {
-          const fresh = registry.hosts().offers.find((o) => !beforeOffers.has(o.offerID) && o.protocol === "ok")
-          if (fresh) finish(null, fresh.offerID)
+          const matched = offerForKey(offerKey)
+          if (matched) finish(null, matched)
+        }
+        const onAbort = () => {
+          killChild()
+          finish(new Error("Launch cancelled."))
         }
         const onExit = (code: number | null) => {
-          managed.delete(sessionID)
+          managed.delete(offerKey)
           const detail = stderrTail.trim().split(/\r?\n/).at(-1) || `usd-previs exited (${code ?? "signal"})`
           finish(new Error(detail))
         }
         const onError = (err: Error) => {
-          managed.delete(sessionID)
+          managed.delete(offerKey)
           finish(err)
         }
 
-        const unsubscribe = registry.onChange(() => check())
+        const unsubscribe = registry.onChange(() => {
+          check()
+          queueMicrotask(check)
+        })
+        const poll = setInterval(check, 50)
         const timer = setTimeout(() => {
-          try {
-            child.kill()
-          } catch {
-            // Ignore cleanup failure.
-          }
-          managed.delete(sessionID)
+          killChild()
           finish(new Error("Timed out waiting for usd-previs to initialize RTX."))
         }, STARTUP_TIMEOUT_MS)
 
+        if (disposed || effectiveSignal.aborted) {
+          onAbort()
+          return
+        }
+        effectiveSignal.addEventListener("abort", onAbort, { once: true })
         child.on("exit", onExit)
         child.on("error", onError)
         check()
       })
 
       entry.offerID = offerID
-      child.once("exit", () => {
-        if (managed.get(sessionID)?.child === child) managed.delete(sessionID)
-      })
+      child.once("exit", () => managed.delete(offerKey))
+
+      if (
+        disposed ||
+        effectiveSignal.aborted ||
+        (verifyOwnership && !(await verifyOwnership())) ||
+        disposed ||
+        effectiveSignal.aborted
+      ) {
+        killChild()
+        throw new Error("Launch cancelled or conversation ownership changed.")
+      }
+      // Another host attached meanwhile wins; the previous one merely stopping or detaching does not.
+      const now = registry.binding(sessionID)
+      if (now && (now.offerID !== before?.offerID || now.scriptHandle !== before?.scriptHandle)) {
+        killChild()
+        throw new Error("Another USD RTX host was attached while this one was starting.")
+      }
 
       const attached = registry.attach(offerID, sessionID, true)
       if (attached.outcome !== "attached") {
+        killChild()
         throw new Error(`Failed to attach usd-previs (${attached.outcome}).`)
       }
-      await rememberAttachment(sessionID)
+      // Stored for restarts without holding the launch open: the engine is attached already.
+      void rememberAttachment(sessionID).catch(() => {})
       return { ok: true, offerID, scenePath }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
       lastError.set(sessionID, msg)
       return { ok: false, error: msg }
     } finally {
-      starting.delete(sessionID)
+      launchingKeys.delete(offerKey)
+      if (creating) creatingScenes().delete(creating)
     }
   }
 
-  const stop = async (sessionID: string): Promise<{ ok: boolean }> => {
+  const stop = async (
+    sessionID: string,
+    expectedOfferID?: string,
+    verifyOwnership?: () => Promise<boolean>,
+    cancelLaunch = false,
+  ): Promise<{ ok: boolean }> => {
     const bound = registry.binding(sessionID)
+    if (expectedOfferID && bound && bound.offerID !== expectedOfferID) {
+      return { ok: false }
+    }
+    // Only the agent's stop cancels a launch in flight: the panel's stop aims at the host it shows and leaves
+    // the conversation's next engine alone.
+    if (cancelLaunch) cancels.get(sessionID)?.abort()
+    const targetOfferID = bound?.offerID ?? expectedOfferID
     if (bound) {
+      // Keep the stopping host out of auto-attach and the offer list until its offer is withdrawn.
+      stoppingOffers.set(bound.offerID, Date.now() + STOPPING_RESERVE_MS)
       await requestHost(
         bound.endpoint,
         "shutdown",
         { script_handle: bound.scriptHandle },
         { timeoutMs: SHUTDOWN_RPC_TIMEOUT_MS },
       ).catch(() => {})
-      await forgetAttachment(sessionID).catch(() => {})
-      registry.detach(sessionID)
+      if (verifyOwnership && !(await verifyOwnership())) {
+        return { ok: false }
+      }
+      const stillBound = registry.binding(sessionID)
+      if (!stillBound || (stillBound.offerID === bound.offerID && stillBound.scriptHandle === bound.scriptHandle)) {
+        await forgetAttachment(sessionID).catch(() => {})
+        // Re-checked after that wait, with nothing awaited before the detach.
+        if (verifyOwnership && !(await verifyOwnership())) return { ok: false }
+        const afterForget = registry.binding(sessionID)
+        if (afterForget && afterForget.offerID === bound.offerID && afterForget.scriptHandle === bound.scriptHandle) {
+          registry.detach(sessionID)
+        }
+      }
     }
-    const entry = managed.get(sessionID)
-    if (entry) {
-      managed.delete(sessionID)
+    // Unbound, this conversation only stops engines no conversation can reach any more (offer gone or never
+    // advertised): an engine still offered may now be attached to another conversation.
+    // The engine's current offer comes from its key: a re-advertised engine gets a new offer ID.
+    for (const [offerKey, entry] of managed) {
+      if (entry.sessionID !== sessionID) continue
+      const live = offerForKey(offerKey)
+      if (targetOfferID && (live ?? entry.offerID) !== targetOfferID) continue
+      if (!bound && live) continue
+      managed.delete(offerKey)
       if (entry.child.exitCode === null && !entry.child.killed) {
         setTimeout(() => {
           if (entry.child.exitCode === null && !entry.child.killed) {
@@ -285,10 +469,25 @@ export function createUsdLauncher(deps: {
   }
 
   const dispose = async () => {
-    for (const sessionID of [...managed.keys()]) {
-      await stop(sessionID).catch(() => {})
+    disposed = true
+    disposeController.abort()
+    for (const [offerKey, entry] of [...managed.entries()]) {
+      managed.delete(offerKey)
+      const bound = registry.binding(entry.sessionID)
+      if (bound && entry.offerID && bound.offerID === entry.offerID) {
+        await stop(entry.sessionID, entry.offerID).catch(() => {})
+      }
+      if (entry.child.exitCode === null && !entry.child.killed) {
+        try {
+          entry.child.kill()
+        } catch {
+          // Ignore already-exited child.
+        }
+      }
     }
   }
 
-  return { statusFor, start, stop, dispose }
+  const isStarting = (sessionID: string) => pending.has(sessionID)
+
+  return { statusFor, isReservedOffer, isStarting, start, waitForLaunch, stop, dispose }
 }

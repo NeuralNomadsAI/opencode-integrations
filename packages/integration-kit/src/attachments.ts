@@ -106,7 +106,7 @@ export function createAttachments(options: {
   storage?: AttachmentStorage
   now?: () => number
   // A fresh ownership snapshot of the session at this Location (null when it is not verifiably ours).
-  owns: (sessionID: string) => Promise<BindingAuthority | null>
+  owns: (sessionID: string, signal?: AbortSignal) => Promise<BindingAuthority | null>
 }) {
   const { registry, storage } = options
   const shared = sharedFor(options.app)
@@ -177,21 +177,30 @@ export function createAttachments(options: {
     forget,
 
     // Attaches back each stored conversation (or only `sessionID`) whose application is offered again.
-    async restore(sessionID?: string) {
+    async restore(sessionID?: string, signal?: AbortSignal) {
       const offers = live()
       for (const record of [...records.values()]) {
+        if (signal?.aborted) return
         if (sessionID !== undefined && record.session !== sessionID) continue
         if (registry.binding(record.session)) continue
         const offerID = offerOf(record.host)
         if (!offerID || offers.get(offerID)?.protocol !== "ok") continue
-        const authority = await options.owns(record.session)
+        const authority = await options.owns(record.session, signal)
         // Synchronous after the snapshot (RPC-12): the same registry state, still stored (a detach may have
         // forgotten it meanwhile), still no binding, the offer still live.
-        if (!authority || !registry.current(authority) || records.get(record.session) !== record) continue
+        if (signal?.aborted || !authority || !registry.current(authority) || records.get(record.session) !== record)
+          continue
         if (registry.binding(record.session)) continue
         if (!live().has(offerID)) continue
         if (registry.attach(offerID, record.session).outcome === "attached") record.seen = now()
       }
+    },
+
+    // Resolves a live, compatible offer ID by its offer_key via the daemon-shared trackAdvertise map.
+    offerForKey(offerKey: string): string | null {
+      if (typeof offerKey !== "string" || !offerKey) return null
+      const offerID = offerOf(hostDigest(offerKey, options.app))
+      return offerID && live().get(offerID)?.protocol === "ok" ? offerID : null
     },
 
     // Renews the lease of the stored attachments whose application is offered; forgets those gone longer than it.
