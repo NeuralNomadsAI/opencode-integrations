@@ -563,7 +563,12 @@ export async function setupUsd(ctx: Plugin.Context, deps: UsdDeps = {}) {
           throw new Error("This conversation's ownership is unverifiable: try again.")
         }
         return json(
-          await launcher.stop(context.sessionID, undefined, () => verifyOwnership(context.sessionID, context.signal)),
+          await launcher.stop(
+            context.sessionID,
+            undefined,
+            () => verifyOwnership(context.sessionID, context.signal),
+            true,
+          ),
         )
       }
       if (action === "open_scene") {

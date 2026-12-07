@@ -399,14 +399,15 @@ export function createUsdLauncher(deps: {
     sessionID: string,
     expectedOfferID?: string,
     verifyOwnership?: () => Promise<boolean>,
+    cancelLaunch = false,
   ): Promise<{ ok: boolean }> => {
     const bound = registry.binding(sessionID)
     if (expectedOfferID && bound && bound.offerID !== expectedOfferID) {
       return { ok: false }
     }
-    // Only an untargeted stop (the agent's) cancels a launch in flight: a stop aimed at the shown host leaves
+    // Only the agent's stop cancels a launch in flight: the panel's stop aims at the host it shows and leaves
     // the conversation's next engine alone.
-    if (!expectedOfferID) cancels.get(sessionID)?.abort()
+    if (cancelLaunch) cancels.get(sessionID)?.abort()
     const targetOfferID = bound?.offerID ?? expectedOfferID
     if (bound) {
       // Keep the stopping host out of auto-attach and the offer list until its offer is withdrawn.
@@ -423,6 +424,8 @@ export function createUsdLauncher(deps: {
       const stillBound = registry.binding(sessionID)
       if (!stillBound || (stillBound.offerID === bound.offerID && stillBound.scriptHandle === bound.scriptHandle)) {
         await forgetAttachment(sessionID).catch(() => {})
+        // Re-checked after that wait, with nothing awaited before the detach.
+        if (verifyOwnership && !(await verifyOwnership())) return { ok: false }
         const afterForget = registry.binding(sessionID)
         if (afterForget && afterForget.offerID === bound.offerID && afterForget.scriptHandle === bound.scriptHandle) {
           registry.detach(sessionID)
