@@ -1,0 +1,12 @@
+{
+  "name": "blender_camera",
+  "domain": "tools",
+  "kind": "hostless",
+  "risk": "write",
+  "description": "Frame subjects across shots, solve landmarks or refine a view against images. help lists params. Preview until params.apply:true.",
+  "args": {
+    "action": { "type": "string", "enum": ["help", "camera", "solve", "align", "optimize"] },
+    "params": { "type": "object" }
+  },
+  "execution": { "strategy": "plugin" }
+}

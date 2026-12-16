@@ -107,6 +107,8 @@ export async function loadPlugin(
   const events: Array<{ name: string; data: unknown }> = []
   const permissions: Array<{ action: string; resources: string[] }> = []
   const instructions: Array<{ sessionID: string; key: string; value: string }> = []
+  type PromptEvent = { sessionID: string; prompt: { files?: { uri: string; description: string }[] } }
+  let promptHook: ((event: PromptEvent) => Promise<void>) | undefined
   const toolTransforms: Array<(editor: unknown) => void> = []
   let tools = new Map<string, Info>()
   const skills = new Map<string, { id: string; content: string }>()
@@ -136,6 +138,14 @@ export async function loadPlugin(
     location,
     storage,
     session: {
+      hook: async (name: string, fn: (event: PromptEvent) => Promise<void>) => {
+        if (name === "prompt") promptHook = fn
+        return {
+          dispose: async () => {
+            promptHook = undefined
+          },
+        }
+      },
       // Instructions entries the plugin puts into conversations (its working method).
       instructions: {
         entry: {
@@ -216,6 +226,11 @@ export async function loadPlugin(
     events,
     permissions,
     instructions,
+    async prompt(sessionID = "ses_test") {
+      const event: PromptEvent = { sessionID, prompt: {} }
+      await promptHook?.(event)
+      return event.prompt.files ?? []
+    },
     skills,
     toolNames: () => [...tools.keys()].sort(),
     async rpc(method: string, payload: unknown = {}) {

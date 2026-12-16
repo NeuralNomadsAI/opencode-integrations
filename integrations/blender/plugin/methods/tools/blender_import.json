@@ -7,7 +7,7 @@
   "args": {
     "source": {
       "type": "string",
-      "enum": ["blenderkit", "sketchfab", "file"],
+      "enum": ["blenderkit", "sketchfab", "file", "mesh_npz"],
       "description": "Where from (not with task)."
     },
     "action": {
@@ -30,7 +30,7 @@
     },
     "path": {
       "type": "string",
-      "description": "import from file: a file path (absolute or relative to the project) or an https:// URL."
+      "description": "Local path or https URL. mesh_npz: local NumPy archive with positions [N,3], face_vertices flat indices, face_sizes flat counts. Numeric arrays only."
     },
     "target_object": {
       "type": "string",

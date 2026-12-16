@@ -6,7 +6,8 @@ import { type EntryPut, methodAttacher as kitAttacher, resetMethodForTests as re
 export const METHOD_KEY = "blender.method"
 export const METHOD_TEXT = [
   "Working on the open Blender:",
-  "- Your knowledge of its Python API may be older than it: read its version (blender_hosts, blender_inspect).",
+  "- Drafts: blender_verify render:true in-session. Deliver files: blender_render (isolated), even at low resolution.",
+  "- Read the current API version (blender_hosts, blender_inspect).",
   "- Inspect the exact element before coding it (blender_inspect search, type, operator, node type in its tree, data).",
   "- After an error, read its hint and inspect again; never guess twice. A refused operator's hint names the context that passes.",
   "- Turn each requirement of your task into a check (value, comparison, frames; visible for what must be seen).",

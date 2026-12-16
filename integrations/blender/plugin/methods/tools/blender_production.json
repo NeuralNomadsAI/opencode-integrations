@@ -1,0 +1,37 @@
+{
+  "name": "blender_production",
+  "domain": "tools",
+  "kind": "hostless",
+  "risk": "write",
+  "description": "Coordinate project tasks, review deliveries, export assets and monitor jobs. help lists params.",
+  "args": {
+    "action": {
+      "type": "string",
+      "enum": [
+        "help",
+        "style",
+        "helper",
+        "layout",
+        "index",
+        "budget",
+        "quality",
+        "jobs",
+        "export",
+        "board",
+        "plan",
+        "claim",
+        "release",
+        "lookup",
+        "publish",
+        "submit",
+        "approve",
+        "reject",
+        "wait",
+        "comment",
+        "assign"
+      ]
+    },
+    "params": { "type": "object" }
+  },
+  "execution": { "strategy": "plugin" }
+}

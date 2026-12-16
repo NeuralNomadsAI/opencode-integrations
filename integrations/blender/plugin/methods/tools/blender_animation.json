@@ -1,0 +1,9 @@
+{
+  "name": "blender_animation",
+  "domain": "tools",
+  "kind": "hostless",
+  "risk": "write",
+  "description": "Analyze evaluated motion, contacts, foot sliding, camera exits or manage physics caches. help lists params.",
+  "args": { "action": { "type": "string", "enum": ["help", "motion", "physics"] }, "params": { "type": "object" } },
+  "execution": { "strategy": "plugin" }
+}

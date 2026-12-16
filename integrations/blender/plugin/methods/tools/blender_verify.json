@@ -5,9 +5,13 @@
   "kind": "host-backed",
   "risk": "read",
   "args": {
+    "reference": {
+      "type": "string",
+      "description": "Reference image (absolute or project-relative). Color, exposure EV, detail, phase alignment and localized errors per frame. Single-frame PNG: render, reference, absolute difference ×4."
+    },
     "criteria": {
       "type": "array",
-      "description": "Up to 50 checks: {expr: a read-only Python expression, or path: from bpy.data; op: < <= > >= == != approx between in contains; value; frame or frames (default: the call's); tol (approx, default 1e-4); label}. In expr: bounds(name).min.z (world bounds of the evaluated geometry), ev(name) (evaluated object), world(name), scene, frame, bpy, Vector, math. Vectors compare element by element.",
+      "description": "Up to 50 checks: {expr: read-only Python (no lambda, := or private names), or path: from bpy.data; op: < <= > >= == != approx between in contains; value; frame or frames; tol (approx, default 1e-4); label}. In expr: bounds(name).min.z, ev(name).matrix_world (evaluated matrix), world(name) (position vector), scene, frame, bpy, Vector, math. Vectors compare element by element.",
       "items": {
         "type": "object"
       }
@@ -18,7 +22,7 @@
     },
     "saved": {
       "type": "any",
-      "description": "true: read the open file as saved on disk (a background Blender opens it; same criteria, visible and render), or a .blend path. The file is what is delivered: check its requirements here before reporting."
+      "description": "Omit for in-session drafts with render:true (pauses live navigation). For delivery checks use true or a .blend path to reopen the saved file in isolation. Use blender_render to produce final images or video."
     },
     "render": {
       "type": "boolean",

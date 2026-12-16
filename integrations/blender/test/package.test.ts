@@ -8,6 +8,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 import { addonRoot, kitServicePath, payloadBytes, pluginRoot, sha256 } from "../plugin/scripts/host-payload.ts"
+import { domainRequest } from "../plugin/src/domains.ts"
 import { readPackage } from "../plugin/src/integration.ts"
 import { readStoredZip } from "../plugin/src/zip.ts"
 
@@ -55,7 +56,7 @@ describe("licences and content", () => {
     assert.equal(pkg.license, "MIT AND GPL-3.0-or-later")
     assert.match(readFileSync(join(pluginRoot, "LICENSE"), "utf8"), /^MIT License/)
     assert.match(readFileSync(join(addonRoot, "LICENSE"), "utf8"), /GNU GENERAL PUBLIC LICENSE\s+Version 3/)
-    for (const file of readdirSync(join(pluginRoot, "programs")))
+    for (const file of readdirSync(join(pluginRoot, "programs")).filter((name) => name.endsWith(".py")))
       assert.match(
         readFileSync(join(pluginRoot, "programs", file), "utf8"),
         /^# SPDX-License-Identifier: GPL-3\.0-or-later\n/,
@@ -69,12 +70,40 @@ describe("licences and content", () => {
     }
     const notice = readFileSync(join(pluginRoot, "NOTICE.md"), "utf8")
     for (const part of ["`programs/`", "Blender Lab", "GPL-3.0-or-later", "MIT"]) assert.ok(notice.includes(part), part)
-    assert.deepEqual(pkg.files.sort(), ["LICENSE", "NOTICE.md", "README.md", "dist", "host", "methods", "programs"])
+    assert.deepEqual(pkg.files.sort(), [
+      "CHANGELOG.md",
+      "GUIDE.fr.md",
+      "LICENSE",
+      "METHODS.md",
+      "NOTICE.md",
+      "README.md",
+      "dist",
+      "host",
+      "methods",
+      "panel",
+      "programs/*.py",
+    ])
+    for (const file of pkg.files.filter((file) => file.endsWith(".md"))) {
+      assert.ok(readFileSync(join(pluginRoot, file), "utf8").trim(), file)
+    }
     assert.ok(!existsSync(join(pluginRoot, "data")) && !existsSync(join(pluginRoot, "skills")))
   })
 })
 
 describe("method inventory", () => {
+  it("keeps agent action menus, local help and domain routing in sync", () => {
+    for (const manifest of toolManifests()) {
+      const { name } = manifest
+      const help = domainRequest(name, { action: "help" })?.help
+      const menu = (manifest as { args?: { action?: { enum?: string[] } } }).args?.action?.enum
+      if (!help && !menu?.includes("help")) continue
+      assert.ok(help && menu, name)
+      assert.deepEqual([...menu].sort(), ["help", ...Object.keys(help)].sort(), name)
+      for (const action of Object.keys(help)) {
+        assert.equal(domainRequest(name, { action })?.args?.headless, action, `${name}.${action}`)
+      }
+    }
+  })
   it("names every 0.2.0 tool and catalog entry with what became of it", () => {
     const text = readFileSync(join(pluginRoot, "METHODS.md"), "utf8")
     for (const tool of [
