@@ -1,5 +1,11 @@
 # Method inventory
 
+By default the agent uses the eleven original tools and Blender's Python API.
+`blender_hosts` with `headless:"production"` lists production services locally.
+Optional domain tools (`domainTools:true`, action `help`): `blender_scene`,
+`blender_geometry`, `blender_material`, `blender_animation`, `blender_camera`,
+`blender_validate`, `blender_production`. They reuse the existing host operations.
+
 What OpenCode for Blender 0.4.0 keeps, replaces and retires from 0.2.0. The 0.2.0 sources stay in Git at
 `ec99ef2` (the last `main` commit with them), from which each retired part can be reintroduced (see the end).
 
