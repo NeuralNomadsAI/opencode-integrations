@@ -180,7 +180,7 @@ def read_only_expression(text):
     tree = ast.parse(text, mode="eval")
     for node in ast.walk(tree):
         if isinstance(node, (ast.NamedExpr, ast.Lambda)):
-            raise ValueError("criteria: %r is not a plain read" % text)
+            raise ValueError("criteria: no lambda or :=; use a comprehension or repeat the expression")
         if isinstance(node, ast.Attribute) and (node.attr.startswith("_") or node.attr == "ops"):
             raise ValueError("criteria: %r reaches %s, which is not a read" % (text, node.attr))
         if isinstance(node, ast.Name) and node.id.startswith("_"):
@@ -278,8 +278,10 @@ def compare(measured, op, value, tol):
         return all(compare(m, op, t, tol) for m, t in zip(seq, targets))
     if op == "approx":
         return abs(measured - value) <= tol
-    return {"<": measured < value, "<=": measured <= value, ">": measured > value, ">=": measured >= value,
-            "==": measured == value, "!=": measured != value}[op]
+    # Do not evaluate ordering for equality: e.g. an object can be compared to None but not sorted against it.
+    import operator
+    return {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge,
+            "==": operator.eq, "!=": operator.ne}[op](measured, value)
 
 
 def criterion_frames(c):
@@ -424,7 +426,11 @@ def run_checks():
         if not isinstance(c, dict) or not (("expr" in c) ^ ("path" in c)) or c.get("op") not in OPS or "value" not in c:
             raise ValueError("criteria[%d]: {expr or path, op: one of %s, value, frame or frames, tol?, label?}" % (i, OPS))
         text = c["expr"] if "expr" in c else "bpy.data." + c["path"]
-        compiled.append((c, text, read_only_expression(text), criterion_frames(c)))
+        try:
+            code = read_only_expression(text)
+        except (ValueError, SyntaxError, TypeError) as ex:
+            raise ValueError("criteria[%d]: %s" % (i, ex)) from None
+        compiled.append((c, text, code, criterion_frames(c)))
     targets = []
     if VISIBLE:
         spec = {"object": VISIBLE} if isinstance(VISIBLE, str) else VISIBLE
@@ -443,12 +449,16 @@ def run_checks():
             for index, (c, text, code, fs) in enumerate(compiled):
                 if f not in fs:
                     continue
+                entry = {"frame": f, "passed": False}
                 try:
                     value = eval(code, namespace(dg, f))  # noqa: S307 - a checked read-only expression
-                    entry = {"frame": f, "measured": rounded(value),
-                             "passed": bool(compare(value, c["op"], c["value"], float(c.get("tol", 1e-4))))}
+                    entry["measured"] = rounded(value)
+                    entry["passed"] = bool(compare(value, c["op"], c["value"], float(c.get("tol", 1e-4))))
                 except Exception as ex:  # noqa: BLE001
-                    entry = {"frame": f, "passed": False, "error": ("%s: %s" % (type(ex).__name__, ex))[:300]}
+                    error = "%s: %s" % (type(ex).__name__, ex)
+                    if isinstance(ex, AttributeError) and "world(" in text and "Vector" in error:
+                        error += "; world(name) is a position; use ev(name).matrix_world for the matrix"
+                    entry["error"] = error[:300]
                 measured.setdefault(index, []).append(entry)
             if f in targets:
                 seen.append(visibility(obj, f, dg))
@@ -535,6 +545,56 @@ def seen_at(cam, dg, u, v):
     return obj.original.name if hit and obj is not None else "the world (no object)"
 
 
+def compare_image(path, px, w, h):
+    """Linear RGBA, compare against a resized copy. Pixel boxes start at top left."""
+    import numpy as np
+    image = bpy.data.images.load(path, check_existing=False)
+    try:
+        original = list(image.size)
+        if min(original) < 1:
+            raise ValueError("Cannot load reference image.")
+        if original != [w, h]:
+            image.scale(w,h)
+        ref = np.empty(w*h*4, np.float32)
+        image.pixels.foreach_get(ref)
+    finally:
+        bpy.data.images.remove(image)
+    target = ref.reshape(h,w,4)[::-1]
+    current = np.asarray(px, np.float32).reshape(h,w,4)[::-1]
+    delta = current-target
+    error = np.abs(delta[:,:,:3]).mean(2)
+    cells = []
+    for y in range(4):
+        for x in range(4):
+            left, top, right, bottom = x*w//4,y*h//4,(x+1)*w//4,(y+1)*h//4
+            block = error[top:bottom,left:right]
+            if block.size:
+                cells.append({"box":[left,top,right,bottom],"mae":round(float(block.mean()),5)})
+    rgb = delta[:,:,:3].mean((0,1))
+    lum = np.stack([a[:,:,:3] @ [.2126,.7152,.0722] for a in (current,target)])
+    means = lum.mean((1,2))
+    stride = max(1,max(w,h)//256)
+    sample = lum[:,::stride,::stride]
+    detail = [float(sum(np.abs(np.diff(a,axis=i)).mean() for i in range(2) if a.shape[i]>1)) for a in sample]
+    ft = np.fft.rfft2(sample-sample.mean((1,2),keepdims=True))
+    phase = ft[1]*ft[0].conjugate()
+    corr = np.fft.irfft2(phase/np.maximum(np.abs(phase),1e-10),s=sample.shape[1:],axes=(-2,-1))
+    shift = [(int(v) if v<=n//2 else int(v)-n)*stride for v,n in zip(np.unravel_index(corr.argmax(),corr.shape),corr.shape)]
+    guide = {"exposure_ev":float(np.log2(means[1]/means[0])) if min(means)>1e-6 else None,
+             "detail_render_reference":detail,"move_render_xy_px":shift[::-1] if corr.max()>.05 else None,
+             "phase_peak":float(corr.max()),"alignment_stride":stride}
+    triptych = None
+    if len(frames)==1:
+        diff = np.clip(np.abs(delta)*4,0,1)
+        diff[:,:,3] = 1
+        triptych = np.concatenate((current,target,diff),axis=1)[::-1].ravel()
+        guide["columns"] = ["render","reference","absolute RGB difference x4"]
+    return {"guide":guide,"reference_size":original,"compared_size":[w,h],"rgb_delta":rgb.tolist(),
+            "luma_delta":float(rgb @ [.2126,.7152,.0722]),"mean_absolute_error":float(error.mean()),
+            "alpha_error":float(np.abs(delta[:,:,3]).mean()),
+            "largest_errors":sorted(cells,key=lambda c:-c["mae"])[:4]},triptych
+
+
 def render_frames():
     """The renders (unchanged since 0.4.2): settings, cameras and the current frame restored; the PNG or sheet."""
     old_frame = scene.frame_current
@@ -590,6 +650,8 @@ def render_frames():
             finally:
                 bpy.data.images.remove(img)
             n = w * h
+            if P.get("reference"):
+                facts["comparison"],triptych = compare_image(P["reference"],px,w,h)
             lum = [0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2] for i in range(0, len(px), 4)]
             alpha = px[3::4]
             mean = sum(lum) / n
@@ -607,6 +669,15 @@ def render_frames():
                 if regions:
                     facts["image"]["black_regions"] = regions
             if len(frames) == 1:
+                if P.get("reference"):
+                    out = bpy.data.images.new("OpenCode comparison",w*3,h,alpha=True)
+                    try:
+                        out.pixels.foreach_set(triptych)
+                        out.filepath_raw = path
+                        out.file_format = "PNG"
+                        out.save()
+                    finally:
+                        bpy.data.images.remove(out)
                 with open(path, "rb") as fh:
                     image_b64 = base64.b64encode(fh.read()).decode("ascii")
             else:

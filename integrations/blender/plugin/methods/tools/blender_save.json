@@ -5,6 +5,10 @@
   "kind": "host-backed",
   "risk": "write",
   "args": {
+    "incremental": {
+      "type": "boolean",
+      "description": "Save and switch to the next available numbered .blend in the same folder (starts at _001, preserves existing numbering). Requires a saved file; use alone."
+    },
     "path": {
       "type": "string"
     },

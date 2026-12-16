@@ -5,9 +5,17 @@
   "kind": "host-backed",
   "risk": "write",
   "args": {
+    "persistent": {
+      "type": "boolean",
+      "description": "Reuse an isolated renderer for compatible consecutive stills of a saved private scene in Auto mode. Idle timeout 60s."
+    },
+    "analyze": {
+      "type": "boolean",
+      "description": "After rendering, scan frames for blank images, clipping, duplicates, abrupt changes and brightness flicker. Returns summary and per-frame JSONL path."
+    },
     "output": {
       "type": "string",
-      "description": "The exact output path."
+      "description": "Exact path for a deliverable, regardless of resolution. For in-session visual drafts use blender_verify render:true instead."
     },
     "frame": {
       "type": "integer",
@@ -44,11 +52,21 @@
       "type": "string",
       "enum": ["workbench", "eevee", "cycles"]
     },
+    "optimize_gpu": {
+      "type": "boolean",
+      "description": "Cycles GPU: reuse scene data across frames and accelerate enabled denoising with OpenImageDenoise on compatible hardware. False keeps the file's cache and denoising settings.",
+      "default": true
+    },
+    "device": {
+      "type": "string",
+      "enum": ["AUTO", "CPU", "OPTIX", "CUDA", "HIP", "METAL", "ONEAPI"],
+      "default": "AUTO",
+      "description": "Cycles defaults to AUTO: detect a compatible GPU, otherwise CPU. An explicit backend is required to succeed and never silently switches to CPU. AUTO leaves other engines alone."
+    },
     "unsaved": {
       "type": "string",
-      "description": "With unsaved changes.",
-      "enum": ["refuse", "save", "copy"],
-      "default": "refuse"
+      "description": "With unsaved changes. Defaults to refuse in Automatic, copy in Scene mode. Scene mode keeps Blender's engine, source, device, denoising, cache, resolution and samples over tool overrides.",
+      "enum": ["refuse", "save", "copy"]
     },
     "overwrite": {
       "type": "boolean",

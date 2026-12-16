@@ -1,0 +1,12 @@
+{
+  "name": "blender_validate",
+  "domain": "tools",
+  "kind": "hostless",
+  "risk": "read",
+  "description": "Scene preflight, motion checks and diagnostic Cycles passes on a disposable copy. help lists params.",
+  "args": {
+    "action": { "type": "string", "enum": ["help", "health", "dependencies", "motion", "passes"] },
+    "params": { "type": "object" }
+  },
+  "execution": { "strategy": "plugin" }
+}

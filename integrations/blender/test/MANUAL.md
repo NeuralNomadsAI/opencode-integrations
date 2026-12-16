@@ -7,7 +7,31 @@ The CI runs the add-on's tests, the plugin's tools and the conformance checks in
 - Blender 5.3 or later, with OpenCode Link of this version installed (`blender_install_host`, or the archive in `host/blender/`) and enabled, in a profile you can change.
 - An OpenCode client with this plugin in the global configuration.
 
-## Steps
+## CodeNomad Rune — pending native validation
+
+Use a build containing [CodeNomad #2552](https://github.com/NeuralNomadsAI/CodeNomad/pull/2552).
+Record the Rune build, panel version, OS, Blender version and input device.
+Use a disposable project. Mark a step untested if the target device is unavailable.
+
+1. Confirm the budget starts off and collapsed. Enable it. With a physical
+   pointer, enter `1 h`, `20 min`, `3 s`, `7` renders, `70` frames and
+   `8000` MB. Move directly from minutes to RAM and back; confirm keystrokes
+   always go to the last clicked field. Check labels, margins and Tab.
+2. Reject `60` minutes, correct the value and apply. Verify 4,803 seconds
+   configured and 8,000,000,000 bytes. Change only frames; the deadline
+   must not restart. Switch conversations and return. Clear a limit, then
+   disable the budget and confirm the values no longer apply.
+3. Open a user worker and a factory worker. Switch between them and confirm
+   the active document, selection and live view belong to the same worker.
+4. During a slow in-session preview check dimming, the pause label and ignored
+   navigation. Check automatic recovery after completion and a failed render.
+   During a final render verify that orbit and timeline controls still work.
+5. On a paired touch device check orbit, pan, zoom, seeking, reverse playback,
+   pause and reconnection. Confirm the camera view is unobstructed.
+6. Save incrementally, try cancelling a close, then transfer to a desktop
+   with Link enabled. Confirm the expected file before closing the session.
+
+## Desktop Blender steps
 
 | #   | Ask the conversation, or do                                                | Check                                                                                                                                |
 | --- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |

@@ -177,6 +177,7 @@ class BlenderApp(object):
         self.background = bool(bpy.app.background)
         # Read on the main thread only; the advertiser thread reads this copy.
         self._document, self._document_known = None, False
+        self._disk_version = None
         self.refresh_document()
         self.native_refs = NativeRefs(document_entities)
         self.native = NativeDiscovery(self, self.native_refs)
@@ -234,7 +235,20 @@ class BlenderApp(object):
         if type(bpy.data).__name__ == "_RestrictData":
             return
         self._document = self._read_document()
+        if not self._document_known:
+            self._disk_version = self.disk_version()
         self._document_known = True
+
+    @staticmethod
+    def disk_version():
+        path = getattr(bpy.data, "filepath", "")
+        if not path:
+            return None
+        try:
+            stat = os.stat(path)
+            return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        except OSError:
+            return None
 
     def document_known(self):
         return self._document_known
@@ -246,6 +260,7 @@ class BlenderApp(object):
         if path and current and os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(current)):
             return
         self._saves += 1
+        self._disk_version = self.disk_version()
         self._saved_revision = self._revision
         self._steps_since_save = []
         # Saved by an OpenCode run (a code run calling save_mainfile): what the file holds, to tell at the run's
@@ -360,6 +375,7 @@ class BlenderApp(object):
         self.refresh_document()
         self._revision += 1
         self._loads += 1
+        self._disk_version = self.disk_version()
         self._saved_revision = self._revision if bpy.data.filepath else None
         self._steps_since_save = []
 
@@ -601,7 +617,7 @@ class BlenderApp(object):
         return ["%s:%s" % (spec[0], result[spec[1]])]
 
     def exec_namespace(self):
-        return {"bpy": bpy, "__name__": "__opencode_execute__"}
+        return {"bpy": bpy, "__name__": "__opencode_execute__", "_oc_disk_version": self._disk_version}
 
     @staticmethod
     def watch_operators():

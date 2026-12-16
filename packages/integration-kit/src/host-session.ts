@@ -380,7 +380,7 @@ export function createHostSession(options: HostSessionOptions) {
     return running
   }
 
-  return { ownership, reheld, attachedTo, heldElsewhere, ticket, callHost, hello, hosts, maintain }
+  return { ownership, reheld, attachedTo, heldElsewhere, goneFor, ticket, callHost, hello, hosts, maintain }
 }
 
 export type HostSession = ReturnType<typeof createHostSession>

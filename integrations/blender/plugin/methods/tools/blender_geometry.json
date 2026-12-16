@@ -1,0 +1,12 @@
+{
+  "name": "blender_geometry",
+  "domain": "tools",
+  "kind": "hostless",
+  "risk": "write",
+  "description": "Measure or place meshes, check contact, edit topology. help lists params. spatial previews until params.apply:true.",
+  "args": {
+    "action": { "type": "string", "enum": ["help", "generate", "spatial", "overlaps", "bmesh"] },
+    "params": { "type": "object" }
+  },
+  "execution": { "strategy": "plugin" }
+}

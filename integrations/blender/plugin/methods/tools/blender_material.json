@@ -1,0 +1,9 @@
+{
+  "name": "blender_material",
+  "domain": "tools",
+  "kind": "hostless",
+  "risk": "write",
+  "description": "Inspect material ID and shading passes or tune a look toward a reference. help lists params.",
+  "args": { "action": { "type": "string", "enum": ["help", "passes", "optimize"] }, "params": { "type": "object" } },
+  "execution": { "strategy": "plugin" }
+}

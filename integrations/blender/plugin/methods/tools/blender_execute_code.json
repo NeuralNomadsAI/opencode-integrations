@@ -6,6 +6,37 @@
   "risk": "destructive",
   "dangerous": true,
   "args": {
+    "helpers": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Project Python helper names, in execution order."
+    },
+    "style": { "type": "boolean", "description": "Load project art direction as STYLE." },
+    "audit": {
+      "type": "object",
+      "description": "Private edits check RNA assignments, setattr, cancelled operators, drivers, keys, constraints and sockets. protect:[{object:'Cube',path:'location',evaluated:true}] checks invariants across indirect edits. frames:[1,2] rechecks written values; strict:true rolls back on mismatches."
+    },
+    "background": {
+      "type": "boolean",
+      "description": "Submit a writable private-worker script as a job. Monitor via blender_production action:jobs."
+    },
+    "iteration": {
+      "type": "object",
+      "description": "After a successful private edit: save a new .blend copy, verify the saved file, render PNG, compare and journal. Optional path, reference, max_mae, note, criteria, visible, size, render (default true)."
+    },
+    "memory_mb": {
+      "type": "integer",
+      "description": "Private worker process memory ceiling in MiB during an edit; includes existing scene. Windows/Linux."
+    },
+    "validate": {
+      "type": "object",
+      "description": "Post-edit readback: {checks:[{object:'Cube', path:'location[0]', value:2, tolerance:0.0001}]} or scene-relative path. Mismatch fails the edit and rolls back a background worker."
+    },
+    "rollback_files": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Headless writes only: back up up to 16 existing project-relative output files and restore them on failure or deadline."
+    },
     "code": {
       "type": "string",
       "description": "Python code (or path)."
@@ -17,6 +48,10 @@
     "read_only": {
       "type": "boolean",
       "description": "Inspection: no undo step."
+    },
+    "readonly": {
+      "type": "boolean",
+      "description": "Alias of read_only."
     },
     "timeout_s": {
       "type": "integer",

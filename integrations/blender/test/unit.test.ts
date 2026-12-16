@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it } from "node:test"
@@ -117,6 +117,39 @@ describe("blender_apply follows OpenCode Link's operations (host/ops.json)", () 
 })
 
 describe("fixed programs and render tasks", () => {
+  it("locks overlapping frame sequences and hard links until process exit", () => {
+    execFileSync(PYTHON, ["-I", "-B", join(import.meta.dirname, "write_guard_test.py")], { stdio: "pipe" })
+  })
+  it("routes Cycles across hardware and resumes a memory-limited render without repeating frames", () => {
+    execFileSync(PYTHON, ["-I", "-B", join(import.meta.dirname, "render_devices_test.py")], { stdio: "pipe" })
+  })
+  it("estimates remaining render time without charging GPU queue time per frame", () => {
+    const dir = mkdtempSync(join(tmpdir(), "blender-clock-"))
+    const log = join(dir, "render.log")
+    const frames = ["1", "2", "3", "4"].map((n) => join(dir, `${n}.png`))
+    const task = addTask({
+      pid: process.pid,
+      log,
+      kind: "frames",
+      work: dir,
+      start: 1,
+      end: 4,
+      scene: "Scene",
+      source: "auto",
+      output: join(dir, "#.png"),
+      targets: frames,
+      frames,
+      reports_progress: true,
+    })
+    task.started -= 120000
+    writeFileSync(log, "OPENCODE_QUEUED true\n")
+    assert.equal(taskStatus(task).remaining_s, undefined)
+    writeFileSync(log, `OPENCODE_PROGRESS {"count":2,"seconds":10,"at":${Date.now() / 1000 - 1}}\n`)
+    const status = taskStatus(task)
+    assert.ok(status.elapsed_s >= 120)
+    assert.equal(status.seconds_per_frame, 5)
+    assert.ok(status.remaining_s && status.remaining_s <= 9 && status.remaining_s > 8)
+  })
   it("parameters travel as JSON data; each render gets its own work folder", () => {
     assert.match(programCode("verify", { frame: 30 }), /^import json\nPARAMS = json\.loads\("\{\\"frame\\":30\}"\)\n/)
     const render = programCode("render", { output: "x.png" })
@@ -125,6 +158,33 @@ describe("fixed programs and render tasks", () => {
     assert.match(render, /os\.makedirs\(work\)\n/, "an existing folder is an error, never reused")
   })
 
+  it("waits for a complete render marker even when an older output already exists", (t) => {
+    const work = mkdtempSync(join(tmpdir(), "blender-marker-"))
+    t.after(() => rmSync(work, { recursive: true, force: true }))
+    const output = join(work, "frame.png")
+    const log = join(work, "render.log")
+    const task = addTask({
+      pid: process.pid,
+      work,
+      log,
+      output,
+      kind: "still",
+      frames: [output],
+      targets: [output],
+      start: 1,
+      end: 1,
+      scene: "Scene",
+      source: "auto",
+    })
+    writeFileSync(output, "old")
+    const marker = `OPENCODE_DONE ${JSON.stringify({ output })}\n`
+    writeFileSync(log, marker.slice(0, -3))
+    assert.equal(taskStatus(task).state, "rendering")
+    assert.equal(task.finished, undefined)
+    writeFileSync(output, "new")
+    writeFileSync(log, marker)
+    assert.equal(taskStatus(task).state, "done")
+  })
   it("never reports done when expected files are missing, nor for another task's output", () => {
     const dir = mkdtempSync(join(tmpdir(), "blender-verify-"))
     const frames = [1, 2, 3].map((frame) => join(dir, `shot_${String(frame).padStart(4, "0")}.png`))

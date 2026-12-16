@@ -5,6 +5,132 @@
   "kind": "hostless",
   "risk": "write",
   "args": {
+    "enabled": {
+      "type": "boolean",
+      "description": "recovery: enable automatic checkpoints, false clears the rolling backup."
+    },
+    "headless": {
+      "type": "string",
+      "enum": [
+        "start",
+        "start_factory",
+        "status",
+        "resources",
+        "production",
+        "recovery",
+        "interactive",
+        "resume",
+        "open",
+        "transfer",
+        "history",
+        "extensions",
+        "extension",
+        "stop",
+        "select",
+        "snapshot",
+        "restore",
+        "board",
+        "camera",
+        "overlaps",
+        "spatial",
+        "motion",
+        "passes",
+        "health",
+        "dependencies",
+        "align",
+        "optimize",
+        "bmesh",
+        "jobs",
+        "solve",
+        "diff",
+        "export",
+        "physics",
+        "assets",
+        "idle",
+        "auto",
+        "background",
+        "comment",
+        "assign",
+        "submit",
+        "approve",
+        "reject",
+        "wait",
+        "lookup",
+        "plan",
+        "claim",
+        "release",
+        "publish"
+      ],
+      "description": "auto keeps the selected target, otherwise prefers desktop then private. background requests a worker; interactive requires desktop. production: params.action help lists jobs, diagnostics, budgets and deliveries."
+    },
+    "background": {
+      "type": "boolean",
+      "description": "Run a writable bmesh, export, physics bake/free, align or optimize operation asynchronously on the selected private worker. Monitor via jobs."
+    },
+    "artifacts": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "publish/submit: project-relative companion files or folders, copied and hashed with this delivery."
+    },
+    "objects": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "camera: evaluated mesh names. Returns projected pixel bounds and sampled geometric occlusion."
+    },
+    "fit": { "type": "boolean", "description": "camera: propose a fit without editing, preserving orientation." },
+    "apply": { "type": "boolean", "description": "camera: apply the fit to the active camera." },
+    "exact": { "type": "boolean", "description": "camera: project vertices instead of bounding boxes." },
+    "fill": { "type": "number", "description": "camera: maximum frame fraction, default 0.8." },
+    "grid": { "type": "integer", "description": "camera: 0 disables occlusion; 1–32 rays per axis, default 12." },
+    "assignee": { "type": "string", "description": "assign or plan: verified conversation ID in this project." },
+    "review": { "type": "boolean", "description": "plan: require submit and independent approval before publication." },
+    "recipe": {
+      "type": "string",
+      "description": "lookup/publish/submit: deterministic build spec, including producer version, settings, device and all external input fingerprints. Declared task dependencies are hashed automatically."
+    },
+    "cursor": { "type": "string", "description": "wait: board cursor returned by a previous call." },
+    "wait_s": { "type": "number", "description": "wait: up to 60 seconds for a board change." },
+    "name": {
+      "type": "string",
+      "description": "Worker name for start/select or task name for plan/claim/release/publish. Letters, digits, underscore or hyphen."
+    },
+    "snapshot": {
+      "type": "string",
+      "description": "Snapshot ID from status to restore; defaults to latest. history lists recent iterations. transfer opens and verifies a desktop connection before closing this worker."
+    },
+    "include_scene": {
+      "type": "boolean",
+      "description": "Include active scene state in recipe key for lookup, publish and submit. Saved files use SHA-256; unsaved scenes use a worker-local revision key."
+    },
+    "preview": {
+      "type": "boolean",
+      "description": "snapshot: also write a camera PNG next to the saved copy, with note in iteration history."
+    },
+    "module": { "type": "string", "description": "extension: enabled adapter module from extensions." },
+    "operation": { "type": "string", "description": "extension: start, stop, status or adapter request." },
+    "params": {
+      "type": "object",
+      "description": "health: scene diagnostics and fixes. dependencies: external files. camera: start,end,step. align: reference + render paths, optimize: reference,iterations,size; solve_lens optional, top-level apply. bmesh: object,steps [{op:bevel/subdivide/merge/normals/inset/extrude/triangulate,indices,distance,segments,vector}]. jobs: id,action list/status/wait/cancel. overlaps: clearance, ground_z, samples, against, include_children, ignore_same_hierarchy. solve: points [[X,Y,Z,pixelX,pixelY],...], width,height,solve_lens. diff: absolute before and optional after .blend. export: path,selected,options. assets: action libraries/catalog/list/append/link/override, path, kind, names, catalog UUID. physics: action status/validate/bake/free/keyframes, system all/point/rigid/cloth/particles/fluid/nodes, object, start,end. idle: seconds. Also extension arguments."
+    },
+    "sources": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "lookup/publish/submit: project-relative build scripts, source .blend and textures to hash with recipe, in stable order."
+    },
+    "note": { "type": "string", "description": "Task instructions for plan." },
+    "depends": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Existing task names required by plan."
+    },
+    "file": {
+      "type": "string",
+      "description": "Absolute existing .blend path for start or start_factory. Omit to use the chosen profile's startup scene."
+    },
+    "discard": {
+      "type": "boolean",
+      "description": "Explicitly discard unsaved work on headless stop only."
+    },
     "attach": {
       "type": "string",
       "description": "An offerID from this list."

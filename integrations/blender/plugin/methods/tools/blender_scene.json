@@ -1,0 +1,12 @@
+{
+  "name": "blender_scene",
+  "domain": "tools",
+  "kind": "hostless",
+  "risk": "write",
+  "description": "Inspect scene health, dependencies, changes or libraries. help lists params without opening Blender.",
+  "args": {
+    "action": { "type": "string", "enum": ["help", "health", "dependencies", "diff", "assets"] },
+    "params": { "type": "object" }
+  },
+  "execution": { "strategy": "plugin" }
+}

@@ -11,3 +11,11 @@ __pycache__/
 .DS_Store
 /.scratch/
 target/
+
+# Local Blender scenes, recovery copies and test output (including image sequences).
+/renders/
+/Blender-*.blend
+/Blender-*.png
+*.blend[0-9]*
+*.blend@
+blendcache_*/

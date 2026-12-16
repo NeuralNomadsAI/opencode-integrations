@@ -295,6 +295,48 @@ describe("attachment", () => {
     assert.match(second.shared, /Another conversation is attached to this Blender too: both change the same document/)
   })
 
+  it("allows shared desktop reads but fences overlapping and stale authors", async () => {
+    const loaded = await plugin()
+    let revision = 1,
+      enter!: () => void,
+      release!: () => void
+    const waiting = new Promise<void>((resolve) => {
+      enter = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const host = await fakeHost({
+      methods: {
+        scene: () => ({ revision }),
+        execute_code: async (params) => {
+          if (params.if_revision !== revision) throw Object.assign(new Error("stale"), { code: "stale_revision" })
+          enter()
+          await gate
+          return { revision: ++revision, status: "executed" }
+        },
+      },
+    })
+    await loaded.rpc("advertise", announcement(host.endpoint, host.scriptHandle))
+    for (const id of ["ses_test", "ses_one"]) {
+      await loaded.tool("blender_hosts", { attach: loaded.registry.hosts().offers[0]?.offerID }, id)
+      await loaded.tool("blender_context", {}, id)
+    }
+    const change = (id: string) => loaded.tool("blender_execute_code", { code: "pass" }, id)
+    const first = change("ses_test")
+    await waiting
+    try {
+      await assert.rejects(change("ses_one"), /Another operation/)
+    } finally {
+      release()
+    }
+    await first
+    await assert.rejects(change("ses_one"), /changed since your last read/)
+    await loaded.tool("blender_context", {}, "ses_one")
+    await change("ses_one")
+    assert.equal(revision, 3)
+  })
+
   it("never attaches by itself with two offered Blenders or an incompatible one", async () => {
     const two = await offered(2)
     await assert.rejects(two.loaded.tool("blender_context"), /No Blender is attached to this conversation/)
@@ -304,8 +346,20 @@ describe("attachment", () => {
     await loaded.rpc("advertise", announcement(old.endpoint, old.scriptHandle))
     await assert.rejects(loaded.tool("blender_context"), /incompatible add-on/)
     assert.equal(loaded.registry.binding("ses_test"), null)
-    const none = await plugin()
-    await assert.rejects(none.tool("blender_context"), /No Blender is offered/)
+    const none = await plugin({ answer: () => "deny" })
+    await assert.rejects(none.tool("blender_hosts", { headless: "interactive" }, "ses_one"), /No Blender is offered/)
+    await assert.rejects(none.tool("blender_context", {}, "ses_one"), /No Blender is offered/)
+    await assert.rejects(none.tool("blender_context"), /rejected/)
+    assert.deepEqual(none.permissions.at(-1)?.resources, ["headless:start"])
+  })
+
+  it("auto prefers the desktop; explicit background requests a separate worker", async () => {
+    const { loaded, offerIDs } = await offered(1, () => "deny")
+    const auto = content(await loaded.tool("blender_hosts", { headless: "auto" }))
+    assert.equal(auto.interactive.offerID, offerIDs[0])
+    assert.equal(auto.workers.length, 0)
+    await assert.rejects(loaded.tool("blender_hosts", { headless: "background" }), /rejected/)
+    assert.equal(loaded.registry.binding("ses_test")?.offerID, offerIDs[0])
   })
 
   it("blender_hosts lists without permission; attach asks it; detach releases", async () => {
@@ -357,7 +411,7 @@ describe("tools", () => {
     return { loaded, host }
   }
 
-  it("has eleven tools and no skill", async () => {
+  it("exposes the original eleven tools by default", async () => {
     const loaded = await plugin()
     assert.deepEqual(loaded.toolNames(), [
       "blender_apply",
@@ -373,6 +427,12 @@ describe("tools", () => {
       "blender_verify",
     ])
     assert.equal(loaded.skills.size, 0)
+    await assert.rejects(loaded.tool("blender_geometry", { action: "help" }), /not registered/)
+    const help = content(await loaded.tool("blender_hosts", { headless: "production" }))
+    assert.match(help.params.quality, /artifacts/)
+    assert.equal(help.params.bmesh, undefined)
+    await loaded.tool("blender_hosts", { headless: "production", params: { action: "budget" } })
+    assert.equal(loaded.permissions.length, 0)
   })
 
   it("blender_context reads the typed scene with the query", async () => {
@@ -649,6 +709,21 @@ describe("tools", () => {
       args: { asset_base_id: "abc", target_object: "Wall" },
     })
     assert.equal(content(await loaded.tool("blender_import", { task: "task-1" })).state, "done")
+    const original = loaded.registry.hosts().offers[0]?.offerID
+    const other = await fakeHost({ scriptHandle: "another-document" })
+    await loaded.rpc("advertise", announcement(other.endpoint, other.scriptHandle, "other-offer"))
+    const alternate = loaded.registry.hosts().offers.find((offer) => offer.offerID !== original)
+    assert.ok(alternate)
+    await loaded.tool("blender_hosts", { detach: true })
+    assert.equal(content(await loaded.tool("blender_hosts", { attach: alternate.offerID })).attached, "attached")
+    await assert.rejects(loaded.tool("blender_import", { task: "task-1", cancel: true }), /original scene/)
+    assert.ok(!other.requests.some((req) => req.method === "tasks"))
+    await loaded.tool("blender_hosts", { detach: true })
+    assert.equal(content(await loaded.tool("blender_hosts", { attach: original })).attached, "attached")
+    assert.equal(
+      content(await loaded.tool("blender_import", { task: "task-1" })).origin.instanceID,
+      imported.task.origin.instanceID,
+    )
     await assert.rejects(loaded.tool("blender_import", { source: "file", action: "search", query: "x" }), /by path/)
     await assert.rejects(loaded.tool("blender_import", { source: "sketchfab" }), /needs id/)
   })
@@ -855,7 +930,7 @@ describe("tools", () => {
     const other = await plugin()
     await other.rpc("advertise", announcement(old.endpoint, old.scriptHandle))
     other.registry.attach(other.registry.hosts().offers[0]?.offerID as string, "ses_test")
-    await assert.rejects(other.tool("blender_context"), /no scene method: install OpenCode Link 0\.5\.0/)
+    await assert.rejects(other.tool("blender_context"), /no scene method: install OpenCode Link 0\.6\.0/)
     assert.ok(loaded)
   })
 })

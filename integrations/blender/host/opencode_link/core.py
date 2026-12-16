@@ -912,6 +912,8 @@ class HostCore(object):
 
     def _execute_code(self, params):
         self._check_handle(params)
+        if "if_revision" in params and params["if_revision"] != self.app.revision():
+            raise HostFailure("stale_revision", "Document changed before execution.")
         code = params.get("code")
         if not isinstance(code, str) or not code.strip():
             raise HostFailure("invalid_args", "code is required")
@@ -995,6 +997,8 @@ class HostCore(object):
     def _lab_tool(self, tool, args, params):
         """A bundled Blender Lab tool; read-only tools run without a barrier step."""
         self._check_handle(params)
+        if "if_revision" in params and params["if_revision"] != self.app.revision():
+            raise HostFailure("stale_revision", "Document changed before execution.")
         read_only = bool(tool.get("read_only"))
         if (tool.get("image") or tool["name"].startswith("get_screenshot")) and hasattr(self.app, "refresh_display"):
             # A screenshot shows what the interface last drew: draw the current document first.
