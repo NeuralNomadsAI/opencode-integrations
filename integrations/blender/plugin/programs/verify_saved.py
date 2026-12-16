@@ -46,8 +46,31 @@ try:
         fh.write("\nwith open(%r, 'w', encoding='utf-8') as _out:\n    json.dump(result, _out, default=repr)\n" % out_path)
     command, kwargs = blender_child(path, script, "verify")
     started = time.time()
-    run = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         timeout=int(P.get("timeout_s") or 540), **kwargs)
+    timeout = int(P.get("timeout_s") or 540)
+    lease = P.get("iteration_lease")
+    if lease:
+        # The parent drops this private directory when the job signal aborts
+        # its RPC. Stop only the verification child, never the committed scene.
+        deadline = time.monotonic() + timeout
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **kwargs) as child:
+            try:
+                while os.path.isdir(lease):
+                    try:
+                        output, _ = child.communicate(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() >= deadline:
+                            raise
+                else:
+                    raise RuntimeError("Iteration cancelled.")
+                run = subprocess.CompletedProcess(command, child.returncode, output)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.communicate()
+    else:
+        run = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             timeout=timeout, **kwargs)
     if run.returncode or not os.path.exists(out_path):
         tail = run.stdout.decode("utf-8", "replace")[-1500:] if run.stdout else ""
         raise RuntimeError("the background Blender reading %s gave no result (exit %s):\n%s" % (path, run.returncode, tail))

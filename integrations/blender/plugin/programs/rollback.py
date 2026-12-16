@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -16,6 +17,7 @@ def main():
     folder = Path(request["folder"])
     with guard["reserve_outputs"]([str(p) for p in paths]):
         versions = [guard["disk_version"](path) for path in paths]
+        modes = [stat.S_IMODE(path.stat().st_mode) for path in paths]
         folder.mkdir(parents=True)
         try:
             for index, path in enumerate(paths):
@@ -39,6 +41,7 @@ def main():
                     staged = Path(tmp.name)
                 try:
                     shutil.copyfile(folder / str(index), staged)
+                    staged.chmod(modes[index])
                     os.replace(staged, path)
                 finally:
                     staged.unlink(missing_ok=True)

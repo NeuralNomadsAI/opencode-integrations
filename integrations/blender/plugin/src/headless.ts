@@ -191,27 +191,39 @@ export function launchHeadless(
       })
       .catch(() => fail("Could not verify the private Blender host."))
   })
+  // The stdin protocol has one reply slot. Keep it per process, including
+  // requests whose panel RPC has already returned a preparation notice.
+  let slot: Promise<void> | undefined
+  function dispatch(params: object) {
+    return new Promise<string>((resolve, reject) => {
+      if (phase !== "ready" || failure || preview) return reject(new Error(failure ?? "Blender is busy."))
+      const id = randomUUID()
+      const command = `V${JSON.stringify({ id, params })}\n`
+      if (Buffer.byteLength(command) > 64000) return reject(new Error("Worker command too large."))
+      const timer = setTimeout(() => preview?.finish(undefined, "Preview timed out."), 120000)
+      preview = {
+        id,
+        finish(data, error) {
+          clearTimeout(timer)
+          preview = undefined
+          if (data) resolve(data)
+          else reject(new Error(error ?? "No preview returned."))
+        },
+      }
+      child.stdin.write(command)
+    })
+  }
   return {
     registry,
     ready,
     viewport(params: object) {
-      return new Promise<string>((resolve, reject) => {
-        if (phase !== "ready" || failure || preview) return reject(new Error(failure ?? "Blender is busy."))
-        const id = randomUUID()
-        const command = `V${JSON.stringify({ id, params })}\n`
-        if (Buffer.byteLength(command) > 64000) return reject(new Error("Worker command too large."))
-        const timer = setTimeout(() => preview?.finish(undefined, "Preview timed out."), 120000)
-        preview = {
-          id,
-          finish(data, error) {
-            clearTimeout(timer)
-            preview = undefined
-            if (data) resolve(data)
-            else reject(new Error(error ?? "No preview returned."))
-          },
-        }
-        child.stdin.write(command)
-      })
+      const request = slot ? slot.then(() => dispatch(params)) : dispatch(params)
+      const release = () => {
+        if (slot === tail) slot = undefined
+      }
+      const tail = request.then(release, release)
+      slot = tail
+      return request
     },
     status: () => ({
       phase,

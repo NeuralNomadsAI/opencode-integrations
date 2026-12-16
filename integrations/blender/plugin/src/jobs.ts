@@ -45,7 +45,7 @@ export function createJobs() {
         job.state = "failed"
       })
       .finally(() => {
-        if (job.controller.signal.aborted && job.state === "failed") job.state = "cancelled"
+        if (job.controller.signal.aborted) job.state = "cancelled"
         job.finished = Date.now()
       })
     return summary(job)

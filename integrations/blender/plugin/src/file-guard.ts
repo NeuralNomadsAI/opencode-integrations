@@ -46,6 +46,7 @@ export async function protectFiles(directory: string, inputs: string[], python: 
     if ((await closed) !== 0) throw failure()
   }
   return {
+    folder,
     cleanup: () => finish("commit"),
     restore: () => finish("restore"),
     async release() {

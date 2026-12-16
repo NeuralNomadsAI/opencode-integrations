@@ -1,5 +1,15 @@
 import assert from "node:assert/strict"
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import { connect } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -8,6 +18,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { startFakeHost } from "../../../packages/testing/src/index.ts"
 import { readPackage } from "../plugin/src/integration.ts"
 import { production } from "../plugin/src/production.ts"
+import { resources } from "../plugin/src/resources.ts"
 import { announcement, loadPlugin, memoryStorage } from "./helpers/plugin.ts"
 
 it("reuses only intact deliveries built with identical project inputs", async () => {
@@ -131,6 +142,22 @@ it("detects evaluated overrides, places meshes, checks motion and renders isolat
     call("geometry", { action: "spatial", params: { objects: ["Cube"], target: "Plane", ...params } })
   try {
     await call("hosts", { headless: "start_factory" })
+    const keywords = await call("execute_code", {
+      code: `import bpy
+class TEST_OT_keywords(bpy.types.Operator):
+    bl_idname = "test.audit_keywords"
+    bl_label = "Test audited keywords"
+    line: bpy.props.IntProperty()
+    fn: bpy.props.StringProperty()
+    def execute(self, context):
+        return {'FINISHED'} if (self.line,self.fn)==(7,"ok") else {'CANCELLED'}
+bpy.utils.register_class(TEST_OT_keywords)
+try:
+    result = "FINISHED" in bpy.ops.test.audit_keywords(line=7, fn="ok")
+finally:
+    bpy.utils.unregister_class(TEST_OT_keywords)`,
+    })
+    assert.equal(keywords.result, true, JSON.stringify(keywords))
     const audit = await call("execute_code", {
       audit: { strict: true, frames: [3] },
       code: `import bpy
@@ -405,6 +432,243 @@ it("offers the Rune bundle but refuses unowned sessions and denied launches", as
 })
 
 const blender = process.env.NEURALNOMADS_BLENDER_EXECUTABLE
+async function waitFor(check: () => boolean | Promise<boolean>) {
+  for (let i = 0; i < 500; i++) {
+    if (await check()) return
+    await delay(20)
+  }
+  assert.fail("Timed out waiting for Blender test barrier")
+}
+
+it("shares an in-flight wake with panel selection and admits first edits without a context read", {
+  skip: !blender,
+  timeout: 90000,
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "blender-wake-"))
+  const baseline = resources().workers
+  let gate: Promise<void> | undefined
+  let release!: () => void
+  let asked = false
+  const p = await loadPlugin({
+    location: { directory },
+    options: { blenderExecutable: blender },
+    answer: async (action) => {
+      if (gate && action === "blender_execute_code") {
+        asked = true
+        await gate
+      }
+      return "allow" as const
+    },
+  })
+  const call = async (name: string, args = {}) => JSON.parse(String((await p.tool(`blender_${name}`, args)).content))
+  const host = (headless: string, params = {}) => call("hosts", { headless, params })
+  const panel = (action: string, name: string) =>
+    p.rpc("panelAction", { sessionID, panelID, action, payload: { name } })
+  try {
+    const first = await host("start_factory")
+    await panel("start_factory", "B")
+    await host("idle", { seconds: 1 })
+    await waitFor(async () => !!(await host("status")).suspended && resources().workers === baseline + 1)
+    assert.ok((await call("hosts")).suspended)
+    assert.equal(resources().workers, baseline + 1)
+    const select = panel("select", "main")
+    await waitFor(() => resources().workers === baseline + 2)
+    const [selected, mesh] = await Promise.all([
+      select,
+      host("bmesh", { object: "Cube", steps: [{ op: "triangulate" }] }),
+    ])
+    assert.equal(mesh.after.faces, 12)
+    const resumed = await host("status")
+    assert.notEqual(resumed.worker.pid, first.worker.pid)
+    assert.equal((selected as typeof resumed).worker.pid, resumed.worker.pid)
+    assert.equal((selected as typeof resumed).instanceID, resumed.instanceID)
+    assert.equal(resources().workers, baseline + 2)
+    await waitFor(async () => !!(await host("status")).suspended && resources().workers === baseline + 1)
+    await host("idle", { seconds: 0 })
+    const job = await call("execute_code", {
+      background: true,
+      iteration: { path: join(directory, "resumed.blend"), render: false },
+      code: "import bpy\nresult=len(bpy.data.objects['Cube'].data.polygons)",
+    })
+    const done = await host("jobs", { action: "wait", id: job.id })
+    assert.equal(done.state, "done", JSON.stringify(done))
+    assert.equal(done.result.result, 12)
+    assert.ok(done.result.iteration.saved && done.result.iteration.verification)
+    gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const pending = host("bmesh", { object: "Cube", steps: [{ op: "triangulate" }] })
+    await waitFor(() => asked)
+    await call("hosts", { headless: "select", name: "B" })
+    release()
+    await assert.rejects(pending, /target changed/)
+    const untouched = await call("execute_code", {
+      read_only: true,
+      code: "import bpy\nresult=len(bpy.data.objects['Cube'].data.polygons)",
+    })
+    assert.equal(untouched.result, 6)
+  } finally {
+    release?.()
+    await p.cleanup()
+    rmSync(directory, { recursive: true, force: true })
+    assert.equal(resources().workers, baseline)
+  }
+})
+
+it("drains the actual draw before edits on either side of preparing without replaying input", {
+  skip: !blender,
+  timeout: 70000,
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "blender-draw-"))
+  const p = await loadPlugin({ location: { directory }, options: { blenderExecutable: blender } })
+  const script = async (code: string) => JSON.parse(String((await p.tool("blender_execute_code", { code })).content))
+  try {
+    await p.tool("blender_hosts", { headless: "start_factory" })
+    const setup = await script(`import live,time,pathlib
+folder=pathlib.Path(${JSON.stringify(directory)})
+original=live.Live.pull
+def hold(self,commands,*args):
+    if commands:
+        with (folder/'draws').open('a') as log: log.write('x')
+        for _ in range(1500):
+            if (folder/'release').exists(): break
+            time.sleep(.01)
+    return original(self,commands,*args)
+live.Live.pull=hold`)
+    assert.equal(setup.status, "executed", JSON.stringify(setup))
+    const { streamID } = (await p.rpc("viewportState", { sessionID, live: true })) as { streamID: string }
+    const draw = async (commands: object[], resume = false) =>
+      (await p.rpc("viewportInput", { sessionID, streamID, commands, resume })) as { status: string }
+    const release = join(directory, "release"),
+      draws = join(directory, "draws")
+    for (const late of [false, true]) {
+      rmSync(release, { force: true })
+      const request = draw([{ kind: "grid" }])
+      await waitFor(() => existsSync(draws) && statSync(draws).size === (late ? 2 : 1))
+      if (late) assert.equal((await request).status, "preparing")
+      const edit = script("import bpy\nbpy.context.scene['edited']=True")
+      try {
+        await waitFor(
+          async () =>
+            !!((await p.rpc("panelAction", { sessionID, panelID, action: "status" })) as { viewPending: boolean })
+              .viewPending,
+        )
+        assert.equal((await draw([], true)).status, "paused")
+      } finally {
+        writeFileSync(release, "")
+      }
+      assert.equal((await edit).status, "executed")
+      assert.equal((late ? await draw([], true) : await request).status, "ready")
+      assert.equal((await draw([])).status, "ready")
+    }
+    assert.equal(readFileSync(draws, "utf8"), "xx")
+  } finally {
+    await p.cleanup()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+it("recovers the scene and retains backups when a failed postcondition loses the output directory", {
+  skip: !blender,
+  timeout: 60000,
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "blender-partial-"))
+  const p = await loadPlugin({ location: { directory }, options: { blenderExecutable: blender } })
+  const folder = join(directory, "outputs")
+  mkdirSync(folder)
+  writeFileSync(join(folder, "note.txt"), "original")
+  try {
+    await p.tool("blender_hosts", { headless: "start_factory" })
+    const failed = JSON.parse(
+      String(
+        (
+          await p.tool("blender_execute_code", {
+            code: `import bpy,shutil\nbpy.data.objects['Cube'].location.x=9\nshutil.rmtree(${JSON.stringify(folder)})`,
+            rollback_files: ["outputs/note.txt"],
+            validate: { checks: [{ object: "Cube", path: "location[0]", value: 0 }] },
+          })
+        ).content,
+      ),
+    )
+    assert.equal(failed.message, "Postcondition failed")
+    assert.equal(failed.rollback.restored, false)
+    assert.ok(failed.rollback.scene.restored && existsSync(failed.rollback.path))
+    assert.equal(failed.rollback.outputs.restored, false)
+    assert.ok(failed.rollback.outputs.error)
+    assert.equal(readFileSync(join(failed.rollback.outputs.backups, "0"), "utf8"), "original")
+    const check = await p.tool("blender_execute_code", {
+      read_only: true,
+      code: "import bpy\nresult=bpy.data.objects['Cube'].location.x",
+    })
+    assert.equal(JSON.parse(String(check.content)).result, 0)
+  } finally {
+    await p.cleanup()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+it("cancels iteration during save and during isolated quality without undoing committed edits", {
+  skip: !blender,
+  timeout: 60000,
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "blender-cancel-"))
+  const p = await loadPlugin({ location: { directory }, options: { blenderExecutable: blender } })
+  const marker = join(directory, "saving")
+  const jobAction = async (action: string, id: string) =>
+    JSON.parse(String((await p.tool("blender_hosts", { headless: "jobs", params: { action, id } })).content))
+  try {
+    await p.tool("blender_hosts", { headless: "start_factory" })
+    for (const stage of ["save", "quality"]) {
+      rmSync(marker, { force: true })
+      const pause =
+        stage === "save"
+          ? `def hold(*args):
+    bpy.app.handlers.save_pre.remove(hold)
+    pathlib.Path(${JSON.stringify(marker)}).touch()
+    time.sleep(1)
+bpy.app.handlers.save_pre.append(hold)`
+          : `import subprocess
+launch = subprocess.Popen
+def hold(command, **kwargs):
+    subprocess.Popen = launch
+    script = command.index("--python")
+    wait = ${JSON.stringify(`import pathlib,time; pathlib.Path(${JSON.stringify(marker)}).touch(); time.sleep(20)`)}
+    return launch(command[:script]+["--python-expr",wait]+command[script:], **kwargs)
+subprocess.Popen = hold`
+      const job = JSON.parse(
+        String(
+          (
+            await p.tool("blender_execute_code", {
+              background: true,
+              iteration: { path: join(directory, `${stage}.blend`) },
+              code: `import bpy,pathlib,time
+bpy.data.objects['Cube'].location.x=17
+${pause}`,
+            })
+          ).content,
+        ),
+      )
+      await waitFor(() => existsSync(marker))
+      assert.equal(JSON.parse(String((await p.tool("blender_hosts", {})).content)).worker.phase, "ready")
+      const start = Date.now()
+      await jobAction("cancel", job.id)
+      const done = await jobAction("wait", job.id)
+      assert.equal(done.state, "cancelled", JSON.stringify(done))
+      assert.ok(done.result.committed && done.result.iteration.cancelled)
+      assert.equal(done.result.rollback, undefined)
+      assert.equal(done.result.iteration.verification, undefined)
+      const check = await p.tool("blender_execute_code", {
+        read_only: true,
+        code: "import bpy\nresult=bpy.data.objects['Cube'].location.x",
+      })
+      assert.equal(JSON.parse(String(check.content)).result, 17)
+      assert.ok(Date.now() - start < 10000, "Verification child kept the worker busy after cancellation")
+    }
+  } finally {
+    await p.cleanup()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
 it("pins private targets across auto, panel switches, closure and reused names", {
   skip: !blender,
   timeout: 60000,
@@ -1088,6 +1352,7 @@ np.savez(${JSON.stringify(npz)},positions=np.column_stack([x.ravel(),y.ravel(),n
     assert.match(JSON.stringify(verified), /move_render_xy_px/)
     const sidecar = join(directory, "notes.txt")
     writeFileSync(sidecar, "before")
+    if (process.platform !== "win32") chmodSync(sidecar, 0o664)
     const failed = await run("execute_code", {
       timeout_s: 1,
       rollback_files: ["notes.txt"],
@@ -1098,6 +1363,7 @@ time.sleep(10)`,
     })
     assert.equal(failed.rollback?.restored, true)
     assert.equal(readFileSync(sidecar, "utf8"), "before")
+    if (process.platform !== "win32") assert.equal(statSync(sidecar).mode & 0o777, 0o664)
     assert.doesNotMatch(JSON.stringify(await run("context", {})), /PartialEdit/)
     assert.equal((await host("history")).entries.at(-1).action, "recovery")
   } finally {

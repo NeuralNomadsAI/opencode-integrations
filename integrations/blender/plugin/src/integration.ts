@@ -4,7 +4,8 @@
 
 import { randomUUID } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rmdir, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 
 import type { Plugin } from "@opencode/plugin"
@@ -484,6 +485,7 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
   }
   // A fixed program through the host's code execution, read only (programs.ts).
   const programRun = async (context: ToolContext, name: ProgramName, params: unknown, timeoutMs?: number) => {
+    context.signal.throwIfAborted()
     const out = (await callHost(
       context,
       "execute_code",
@@ -517,7 +519,12 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
 
   // Replays of a command_id without its revision answer the first result (the host replays its own).
   const commandLog = new Map<string, string>()
-  async function iterate(context: ToolContext, edit: Record<string, unknown>, config: Record<string, unknown>) {
+  async function iterate(
+    context: ToolContext,
+    edit: Record<string, unknown>,
+    config: Record<string, unknown>,
+    background = false,
+  ) {
     if (edit.status === "failed") return edit
     const path =
       typeof config.path === "string"
@@ -526,32 +533,42 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
     const preview = path.replace(/\.blend$/i, ".png")
     const record: Record<string, unknown> = { path, note: String(config.note ?? "").slice(0, 1000) }
     try {
+      context.signal.throwIfAborted()
       if (preview === path || existsSync(path) || (config.render !== false && existsSync(preview)))
         throw new Error("Use a new .blend and preview path.")
       await mkdir(dirname(path), { recursive: true })
       await save(context, { path, copy: true })
       record.saved = true
+      context.signal.throwIfAborted()
       // Assess the actual deliverable in one isolated process, including dependency health.
-      const { image_base64, health, ...checks } = (await renderSlot(() =>
-        program(
-          context,
-          "quality",
-          {
-            saved: path,
-            criteria: config.criteria,
-            visible: config.visible,
-            size: config.size ?? 512,
-            render: config.render !== false,
-            reference:
-              typeof config.reference === "string" ? resolve(ctx.location.directory, config.reference) : undefined,
-          },
-          VERIFY_TIMEOUT_MS,
-        ),
-      )) as Record<string, unknown> & { health: { ok: boolean } }
+      const { image_base64, health, ...checks } = (await renderSlot(async () => {
+        // Aborting the RPC alone does not interrupt the verification subprocess.
+        const lease = background ? await mkdtemp(join(tmpdir(), "opencode-iteration-")) : undefined
+        try {
+          return await program(
+            context,
+            "quality",
+            {
+              saved: path,
+              iteration_lease: lease,
+              criteria: config.criteria,
+              visible: config.visible,
+              size: config.size ?? 512,
+              render: config.render !== false,
+              reference:
+                typeof config.reference === "string" ? resolve(ctx.location.directory, config.reference) : undefined,
+            },
+            VERIFY_TIMEOUT_MS,
+          )
+        } finally {
+          if (lease) await rmdir(lease)
+        }
+      })) as Record<string, unknown> & { health: { ok: boolean } }
+      context.signal.throwIfAborted()
       record.health = health
       record.verification = checks
       if (typeof image_base64 === "string") {
-        await writeFile(preview, Buffer.from(image_base64, "base64"), { flag: "wx" })
+        await writeFile(preview, Buffer.from(image_base64, "base64"), { flag: "wx", signal: context.signal })
         record.preview = preview
       }
       const visible = visibilityPassed(config.visible, checks.visible)
@@ -564,7 +581,9 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
       record.passed = false
       record.error = String(error)
     }
+    if (context.signal.aborted) Object.assign(record, { cancelled: true, passed: false })
     await workspace.record(context.sessionID, "iteration", record)
+    if (context.signal.aborted) return { ...edit, committed: true, iteration: record }
     return { ...edit, iteration: record }
   }
 
@@ -587,6 +606,7 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
           }
           if (action === "quality") {
             await assert(context, PERMISSIONS.executeCode, ["blender.quality"], p)
+            unchanged()
             return workspace.run(context.sessionID, async () => {
               const { artifacts, strict, ...checks } = p
               const report = (await renderSlot(() =>
@@ -673,20 +693,24 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
           }
           if ((name !== "spatial" && name !== "generate") || params.apply || args.background === true)
             await assert(context, PERMISSIONS.executeCode, [`blender.${action}`], JSON.parse(JSON.stringify(params)))
-          const run = (signal?: AbortSignal) =>
-            workspace.run(context.sessionID, async () => {
-              unchanged()
+          const run = (signal?: AbortSignal) => {
+            unchanged()
+            return workspace.run(context.sessionID, async () => {
+              const live = workspace.fence(context.sessionID)
+              signal?.throwIfAborted()
               if ((name === "align" || name === "spatial" || name === "generate") && !params.apply && !signal)
                 return program(context, name, params, 3605000)
               const out = await workspace.transaction(
                 context.sessionID,
-                async () =>
-                  (await callHost(
+                async () => {
+                  live()
+                  return (await callHost(
                     signal ? { ...context, signal } : context,
                     "execute_code",
                     { code: programCode(name, params) },
                     3605000,
-                  )) as Record<string, unknown>,
+                  )) as Record<string, unknown>
+                },
                 3600,
                 [],
                 undefined,
@@ -694,6 +718,7 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
               )
               return out.status === "failed" ? out : out.result
             })
+          }
           if (args.background === true) {
             if (workspace.host(context.sessionID) === hostSession)
               throw new Error("Background jobs require a selected private worker.")
@@ -819,7 +844,11 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
       }
       if (args.file !== undefined || args.discard !== undefined) throw new Error("Specify a headless action.")
       const current = workspace.host(context.sessionID)
-      const host = args.attach ? hostSession : current
+      const listing = args.attach === undefined && args.detach === undefined
+      const host =
+        args.attach || (listing && workspace.status(context.sessionID).worker?.phase === "closed")
+          ? hostSession
+          : current
       if (current !== hostSession && args.detach) throw new Error("Switch to headless:interactive first.")
       const out = await host.hosts(args, context, {
         allow: (held, offer) => assert(held, PERMISSIONS.attach, [offer.label], { label: offer.label }),
@@ -910,6 +939,7 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
 
     // The dangerous method (SEC-3): listed by the add-on while it is enabled; every run asks permission.
     async blender_execute_code(args, context) {
+      const admission = workspace.fence(context.sessionID)
       // A script file is read here, byte for byte: no escaping of the code through a JSON or JavaScript string.
       const script =
         typeof args.path === "string" && args.path ? readScript(args.path, ctx.location?.directory) : undefined
@@ -921,9 +951,11 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
       if ((args.iteration || args.background || args.audit) && !privateEdit)
         throw new Error("Iterations and jobs require a writable private worker.")
       if (!code.trim()) throw new Error(script ? `${script.path} is empty.` : "code or path is required.")
-      const held = await ticket(context)
-      if (!held.bound.methods.includes("execute_code")) throw new HostError("method_disabled", "")
-      const checkTarget = workspace.fence(context.sessionID)
+      const held = args.background === true ? undefined : await ticket(context)
+      if (!held && !(await bindings.snapshot(context.sessionID, context.signal)))
+        throw new Error("Cannot verify conversation ownership.")
+      if (held && !held.bound.methods.includes("execute_code")) throw new HostError("method_disabled", "")
+      const checkTarget = held ? workspace.fence(context.sessionID) : admission
       const outputs = Array.isArray(args.rollback_files) ? args.rollback_files.map(String) : []
       if (outputs.length && args.read_only) throw new Error("Read-only scripts cannot use rollback_files.")
       await assert(context, PERMISSIONS.executeCode, [script?.path ?? "*", ...outputs], {
@@ -933,7 +965,7 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
         code: source.length > 4_000 ? `${source.slice(0, 4_000)}\n…` : source,
       })
       const seconds = typeof args.timeout_s === "number" ? Math.min(Math.max(args.timeout_s, 1), 3_600) : undefined
-      const run = async (signal?: AbortSignal) =>
+      const run = async (live: Awaited<ReturnType<typeof ticket>>, signal?: AbortSignal) =>
         (await callHost(
           signal ? { ...context, signal } : context,
           "execute_code",
@@ -947,12 +979,12 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
             : workspace.host(context.sessionID) !== hostSession
               ? 125000
               : undefined,
-          held,
+          live,
         )) as Record<string, unknown>
       if (args.read_only && (args.memory_mb !== undefined || args.validate))
         throw new Error("Limits and postconditions require a writable edit.")
-      const checked = async (signal?: AbortSignal) => {
-        const edit = await run(signal)
+      const checked = async (live: Awaited<ReturnType<typeof ticket>>, signal?: AbortSignal) => {
+        const edit = await run(live, signal)
         const envelope = edit.result as { _oc_audit?: unknown; value?: unknown }
         if (privateEdit && envelope?._oc_audit) {
           edit.audit = envelope._oc_audit
@@ -962,7 +994,9 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
         }
         if (!args.validate || edit.status === "failed") return edit
         try {
-          const validation = (await program(context, "validate", args.validate)) as { passed: boolean }
+          const validation = (await program(signal ? { ...context, signal } : context, "validate", args.validate)) as {
+            passed: boolean
+          }
           return validation.passed
             ? { ...edit, validation }
             : { ...edit, status: "failed", message: "Postcondition failed", validation }
@@ -971,26 +1005,36 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
         }
       }
       const execute = async (signal?: AbortSignal) => {
-        checkTarget()
+        const ctx = signal ? { ...context, signal } : context
+        const live = held ?? (await ticket(ctx))
+        if (!live.bound.methods.includes("execute_code")) throw new HostError("method_disabled", "")
+        const current = workspace.fence(context.sessionID)
         const out =
           args.read_only === true
-            ? await run()
+            ? await run(live)
             : await workspace.transaction(
                 context.sessionID,
-                () => checked(signal),
+                () => {
+                  current()
+                  return checked(live, signal)
+                },
                 seconds ?? 120,
                 outputs,
                 args.memory_mb as number | undefined,
                 signal,
               )
-        return args.iteration ? iterate(context, out, args.iteration as Record<string, unknown>) : out
+        return args.iteration ? iterate(ctx, out, args.iteration as Record<string, unknown>, !!signal) : out
       }
+      checkTarget()
       if (args.background === true)
         return json(
           jobs.start(
             context.sessionID,
             "script",
-            (signal) => workspace.run(context.sessionID, () => execute(signal)),
+            (signal) => {
+              checkTarget()
+              return workspace.run(context.sessionID, () => execute(signal))
+            },
             workspace.origin(context.sessionID),
           ),
         )
@@ -1340,7 +1384,8 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
           return answer
         }
         return (name === "blender_render" && args.task !== undefined) ||
-          (name === "blender_hosts" && args.headless !== undefined) ||
+          (name === "blender_hosts" &&
+            (args.headless !== undefined || (args.attach === undefined && args.detach === undefined))) ||
           (manifest.name === "blender_execute_code" && args.background === true)
           ? await executor(args, context)
           : await workspace.run(

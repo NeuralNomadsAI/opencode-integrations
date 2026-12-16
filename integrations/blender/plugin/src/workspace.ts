@@ -38,6 +38,7 @@ type Instance = {
   streamID?: string
   remoteFrame?: Instance["preview"]
   remoteJob?: Promise<string>
+  drawing?: boolean
   sentView?: number
   name: string
   checkpoints: { id: string; file: string }[]
@@ -258,8 +259,15 @@ export function createWorkspace(
     }
   }
 
-  async function launch(id: string, name: string, file: string | undefined, factory: boolean, panel = false) {
-    const old = pools.get(id)?.get(name)
+  async function launch(
+    id: string,
+    name: string,
+    file: string | undefined,
+    factory: boolean,
+    panel = false,
+    old?: Instance,
+  ) {
+    if (disposed || pools.get(id)?.get(name) !== old) throw new Error("Blender target changed before launch.")
     const worker = launchHeadless(
       marker,
       blenderBinary(executable),
@@ -279,7 +287,7 @@ export function createWorkspace(
         throw new Error("Cannot bind this background Blender to the conversation.")
       const next: Instance = {
         number: old?.number ?? (serials.get(id) ?? 0) + 1,
-        identity: randomUUID(),
+        identity: old?.identity ?? randomUUID(),
         generation: randomUUID(),
         name,
         worker,
@@ -289,6 +297,7 @@ export function createWorkspace(
       }
       const pool = pools.get(id) ?? new Map<string, Instance>()
       if (disposed) throw new Error("Workspace closed.")
+      if (pool.get(name) !== old) throw new Error("Blender target changed during launch.")
       pool.set(name, next)
       if (!old) serials.set(id, next.number)
       pools.set(id, pool)
@@ -344,8 +353,7 @@ export function createWorkspace(
   async function restart(id: string, item: Instance) {
     if (!item.recovery) throw new Error("Blender closed. Restart or restore a saved scene.")
     const point = await item.recovery.restore()
-    const next = await launch(id, item.name, point.file, point.factory)
-    next.identity = item.identity
+    const next = await launch(id, item.name, point.file, point.factory, false, item)
     next.recovery = item.recovery
     next.recovered = point.file
     next.idle = item.idle
@@ -358,8 +366,7 @@ export function createWorkspace(
     // Keep // relative textures and library links relative to the snapshot.
     const path = join(dirname(point.file), `Blender-restored-${randomUUID()}.blend`)
     await copyFile(point.file, path, constants.COPYFILE_EXCL)
-    const next = await launch(id, item.name, path, item.worker.status().profile === "factory")
-    next.identity = item.identity
+    const next = await launch(id, item.name, path, item.worker.status().profile === "factory", false, item)
     next.checkpoints = item.checkpoints
     next.snapshot = item.snapshot
     next.recovery = item.recovery
@@ -406,13 +413,23 @@ export function createWorkspace(
     item.timer.unref()
   }
 
+  const waking = new WeakMap<Instance, Promise<Instance>>()
   async function wake(id: string, item: Instance) {
-    if (!item.sleeping) return item
-    await restore(id, item, item.sleeping)
-    const resumed = pools.get(id)?.get(item.name)
-    if (!resumed) throw new Error("Workspace closed during resume.")
-    await record(id, "wake", { source: item.sleeping.file }, resumed)
-    return resumed
+    const point = item.sleeping
+    if (!point) return item
+    const pending = waking.get(item)
+    if (pending) return pending
+    if (pools.get(id)?.get(item.name) !== item) throw new Error("Blender target changed before resume.")
+    const resume = async () => {
+      await restore(id, item, point)
+      const resumed = pools.get(id)?.get(item.name)
+      if (!resumed || resumed.identity !== item.identity) throw new Error("Blender target changed during resume.")
+      await record(id, "wake", { source: point.file }, resumed)
+      return resumed
+    }
+    const task = resume().finally(() => waking.delete(item))
+    waking.set(item, task)
+    return task
   }
 
   // Only fixed plugin programs run from the panel. No panel-supplied Python or output paths.
@@ -559,11 +576,12 @@ export function createWorkspace(
     if (panel && initial !== current()) throw new Error("The selected Blender instance has changed. Refresh the panel.")
     const choosing = panel && ["select", "start", "start_factory"].includes(action)
     const separate = panel && (choosing || current() !== instances.get(id))
-    if ((action === "remote_view" || action === "remote_frame") && active.has(id) && !separate) {
-      const current = instances.get(id)
-      if (!current?.streaming || current.streamID !== args.streamID) return { status: "unavailable" }
-      deferredViews.add(id)
-      return action === "remote_frame" ? (current.remoteFrame ?? { status: "unavailable" }) : { status: "paused" }
+    const remote = action === "remote_view" || action === "remote_frame"
+    if (remote && ((active.has(id) && !separate) || switching.has(id) || panelBusy.has(id) || current()?.rendering)) {
+      const item = current()
+      if (!item?.streaming || item.streamID !== args.streamID) return { status: "unavailable" }
+      if (!separate && active.has(id)) deferredViews.add(id)
+      return action === "remote_frame" ? (item.remoteFrame ?? { status: "unavailable" }) : { status: "paused" }
     }
     if (switching.has(id) || panelBusy.has(id) || (!separate && active.has(id)) || (!choosing && current()?.rendering))
       throw new Error("Wait for the current Blender operation to finish.")
@@ -571,8 +589,10 @@ export function createWorkspace(
     signal?.throwIfAborted()
     if (args.expectedInstance !== undefined && args.expectedInstance !== current()?.generation)
       throw new Error("The selected Blender instance has changed. Refresh the panel.")
-    const lock = separate ? panelBusy : switching
-    lock.add(id)
+    // A draw owns the worker slot, not the conversation. Its RPC can return
+    // "preparing" before the draw finishes. An admitted edit drains it below.
+    const lock = remote ? undefined : separate ? panelBusy : switching
+    lock?.add(id)
     try {
       let existing = current()
       if (
@@ -639,17 +659,23 @@ export function createWorkspace(
         const commands = args.commands
         if (!Array.isArray(commands) || commands.length > 32 || JSON.stringify(commands).length > 8192)
           throw new Error("Invalid viewport input.")
-        if (args.resume !== true) {
-          if (existing.remoteJob) throw new Error("Viewport is busy.")
-          existing.remoteJob = existing.worker.viewport({
-            internal: "remote_view",
-            commands,
-            moving: args.moving === true,
-            freeze: action === "remote_view" && args.freeze === true && !!existing.remoteFrame,
-          })
+        if (args.resume !== true && !existing.drawing) {
+          const item = existing
+          item.drawing = true
+          existing.remoteJob = existing.worker
+            .viewport({
+              internal: "remote_view",
+              commands,
+              moving: args.moving === true,
+              freeze: action === "remote_view" && args.freeze === true && !!existing.remoteFrame,
+            })
+            .finally(() => {
+              item.drawing = false
+            })
           existing.remoteJob.catch(() => {})
         }
-        if (!existing.remoteJob) return { status: "unavailable" }
+        const job = existing.remoteJob
+        if (!job) return { status: "paused" }
         // Shader compilation can exceed CodeNomad's RPC deadline. Resume the
         // same request instead of issuing a second draw or replaying input.
         let timer: ReturnType<typeof setTimeout> | undefined
@@ -657,7 +683,7 @@ export function createWorkspace(
         let output: string | undefined
         try {
           output = await Promise.race([
-            existing.remoteJob,
+            job,
             new Promise<undefined>((resolve) => {
               timer = setTimeout(() => resolve(undefined), action === "remote_frame" ? 14000 : 4000)
             }),
@@ -665,7 +691,7 @@ export function createWorkspace(
           pending = output === undefined
         } finally {
           clearTimeout(timer)
-          if (!pending) existing.remoteJob = undefined
+          if (!pending && existing.remoteJob === job) existing.remoteJob = undefined
         }
         if (!output) return { status: action === "remote_frame" ? "unavailable" : "preparing" }
         const { image, clock, playing } = JSON.parse(output)
@@ -996,12 +1022,12 @@ export function createWorkspace(
         panelChoice(id)
       return status(id)
     } finally {
-      lock.delete(id)
-      if (separate) {
+      lock?.delete(id)
+      if (lock === panelBusy) {
         for (const done of panelWaiters.get(id) ?? []) done()
         panelWaiters.delete(id)
       }
-      if (!separate) arm(id)
+      if (lock === switching) arm(id)
       if (action !== "remote_view" && action !== "remote_frame") emit(id)
     }
   }
@@ -1068,7 +1094,7 @@ export function createWorkspace(
         disposed ||
         switching.has(id) ||
         active.has(id) ||
-        item.remoteJob
+        item.drawing
       )
         return
       if (!(await defaults.bindings.snapshot(id))) return
@@ -1136,10 +1162,29 @@ export function createWorkspace(
           return point
         }
         const rollback = async (stopWorker: boolean) => {
-          const snapshot = await retainPoint()
           if (stopWorker) await item.worker.abortEdit()
-          await files?.restore()
-          return restore(id, item, snapshot)
+          // Restore dependencies before loading the scene. A missing output
+          // directory must not strand the rejected scene or a stopped worker.
+          let fileError: string | undefined
+          try {
+            await files?.restore()
+          } catch (error) {
+            fileError = String(error)
+          }
+          let path: string | undefined
+          let sceneError: string | undefined
+          try {
+            path = await restore(id, item, await retainPoint())
+          } catch (error) {
+            sceneError = String(error)
+          }
+          return {
+            restored: !!path && !fileError,
+            path,
+            files: outputs,
+            scene: { restored: !!path, snapshot: point?.file ?? item.recovery?.root, error: sceneError },
+            outputs: files && { restored: !fileError, backups: fileError ? files.folder : undefined, error: fileError },
+          }
         }
         const checkpoint_ms = Date.now() - started
         let out: Record<string, unknown>
@@ -1192,12 +1237,12 @@ export function createWorkspace(
             : await run()
         } catch (error) {
           if (interrupted || expired || memory || item.worker.status().phase === "closed") {
-            const path = await rollback(true)
+            const recovery = await rollback(true)
             await record(id, "recovery", {
               error: interrupted ? "cancel" : expired ? "deadline" : memory ? "limited edit" : "closed",
-              path,
+              ...recovery,
             })
-            return { status: "failed", message: String(error), rollback: { restored: true, path, files: outputs } }
+            return { status: "failed", message: String(error), rollback: recovery }
           }
           const snapshot = await retainPoint()
           throw new Error(`${String(error)}. Outcome uncertain; recovery snapshot: ${snapshot.file}`)
@@ -1209,14 +1254,13 @@ export function createWorkspace(
           try {
             await item.worker.viewport({ internal: "memory", mb: 0 })
           } catch (error) {
-            const path = await rollback(true)
-            throw new Error(`Memory limit reset failed; recovered ${path}: ${error}`)
+            return { status: "failed", message: `Memory limit reset failed: ${error}`, rollback: await rollback(true) }
           }
         }
         if (out.status === "failed") {
-          const path = await rollback(false)
-          await record(id, "rollback", { path, checkpoint_ms })
-          return { ...out, rollback: { restored: true, path, files: outputs } }
+          const recovery = await rollback(false)
+          await record(id, "rollback", { ...recovery, checkpoint_ms })
+          return { ...out, rollback: recovery }
         }
         if (point) rmSync(point.file, { force: true })
         await files?.cleanup()
@@ -1254,6 +1298,7 @@ export function createWorkspace(
     async run<T>(id: string, operation: () => Promise<T>, readSignal?: AbortSignal) {
       readSignal?.throwIfAborted()
       const target = instances.get(id)
+      const intended = identity(id)
       if (switching.has(id) || disposed || target?.rendering) throw new Error("Blender is busy.")
       if (target?.selected && active.has(id)) {
         const queue = readers.get(id)
@@ -1265,11 +1310,18 @@ export function createWorkspace(
       }
       try {
         readSignal?.throwIfAborted()
-        if (disposed || (target?.selected && target !== instances.get(id))) throw new Error("Blender target changed.")
+        if (disposed || (target?.selected && intended !== identity(id))) throw new Error("Blender target changed.")
         await budget.load(id)
-        const item = instances.get(id)
-        if (item?.selected && item.sleeping) await wake(id, item)
-        else if (item?.selected && item.recovery && item.worker.status().phase === "closed") await restart(id, item)
+        let item = instances.get(id)
+        if (item?.selected && item.sleeping) item = await wake(id, item)
+        else if (item?.selected && item.recovery && item.worker.status().phase === "closed")
+          item = await restart(id, item)
+        if (item?.drawing) {
+          deferredViews.add(id)
+          await item.remoteJob?.catch(() => {})
+        }
+        if (disposed || (target?.selected && (item !== instances.get(id) || intended !== identity(id))))
+          throw new Error("Blender target changed during admission.")
         readSignal?.throwIfAborted()
         return await operation()
       } finally {

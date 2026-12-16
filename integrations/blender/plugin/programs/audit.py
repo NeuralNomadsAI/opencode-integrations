@@ -127,7 +127,7 @@ def run(source, namespace, filename, options):
             return value
         return Target((owner,prop,line,value))
 
-    def indirect(fn,line,*args,**kwargs):
+    def indirect(fn, line, /, *args, **kwargs):
         result=fn(*args,**kwargs)
         if fn is builtins.setattr and len(args)==3:
             observe(args[0],args[1],None,line,args[2])

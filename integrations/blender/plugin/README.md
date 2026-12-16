@@ -219,6 +219,9 @@ inside the project. An isolated helper using Blender's bundled Python reserves
 these outputs from backup through commit or restoration, even if the worker
 is terminated. Competing plugin saves and renders must retry after release.
 External writers, other files, subprocesses and add-on state are outside rollback.
+If an output cannot be restored, scene recovery still runs. Inspect
+`rollback.scene` and `rollback.outputs` separately; `outputs.backups` points
+to the retained files in declaration order. Restored files keep their mode bits.
 After restoring, re-read `blender_context` and choose a destination with `blender_save`.
 
 **Iterations.** `{"headless":"snapshot","preview":true,"note":"First pass"}` saves
@@ -564,6 +567,8 @@ cannot be assigned a diagnostic index are listed under `unindexed`.
   conversation. Use `params:{action:"wait",id:"…"}` with top-level `wait_s` (up
   to 60), `status` or `cancel`. Cancelling a running edit restarts its worker
   from the checkpoint. External writes require explicit `rollback_files`.
+  Cancelling a subsequent iteration leaves the committed edit in place and
+  reports `committed:true`. A save already dispatched to Blender may finish.
 
 ### Scene operations
 
