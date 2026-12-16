@@ -7,6 +7,8 @@ load the bundled add-on. The Rune panel has its own version in `panel/manifest.j
 
 ### User-facing changes
 
+- Background jobs report `committed:true` after an edit commits, even when
+  cancellation arrives during the recovery capture or iteration.
 - Non-rendering saved checks join the private read queue. Scripts accept
   `readonly` as an alias of `read_only` and reject conflicting values.
 - Verification evaluates only the requested comparison, preserves measurements
@@ -23,6 +25,7 @@ load the bundled add-on. The Rune panel has its own version in `panel/manifest.j
   actions on demand. Seven domain aliases are opt-in (`domainTools:true`).
 - Repeated `auto` keeps the target. Stale panel operations, concurrent desktop
   writers, changed open files and overlapping render outputs are checked.
+- Panel 0.11.8 retries input refused during edits on the same stream only.
 - Panel 0.11.7 separates the viewed scene from the agent's work, names
   workers by document or untitled number and identifies render origins.
   Prompts, jobs, permissions and journal entries track the source instance.

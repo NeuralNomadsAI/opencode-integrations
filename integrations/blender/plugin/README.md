@@ -567,8 +567,9 @@ cannot be assigned a diagnostic index are listed under `unindexed`.
   conversation. Use `params:{action:"wait",id:"…"}` with top-level `wait_s` (up
   to 60), `status` or `cancel`. Cancelling a running edit restarts its worker
   from the checkpoint. External writes require explicit `rollback_files`.
-  Cancelling a subsequent iteration leaves the committed edit in place and
-  reports `committed:true`. A save already dispatched to Blender may finish.
+  Once an edit commits, the job reports `committed:true` even if cancelled
+  during recovery capture or iteration. Do not retry the edit. A save already
+  dispatched to Blender may finish.
 
 ### Scene operations
 

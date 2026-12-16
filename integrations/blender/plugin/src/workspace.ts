@@ -539,7 +539,13 @@ export function createWorkspace(
     if (!(await defaults.bindings.snapshot(id)) || disposed) throw new Error("Cannot verify conversation ownership.")
     await renderMode(id)
     if (action !== "remote_frame" && action !== "remote_view") await budget.load(id)
-    if (action === "status") return status(id)
+    if (action === "status") {
+      const state = status(id)
+      // A paused panel waits for the unlock event rather than retrying in a
+      // tight loop while another panel action or idle check owns admission.
+      if (panel && (switching.has(id) || panelBusy.has(id))) state.viewPending = true
+      return state
+    }
     if (action === "history") {
       const path = journalFile(id)
       const log = await readFile(path, "utf8").catch((e) => {
@@ -581,7 +587,10 @@ export function createWorkspace(
       const item = current()
       if (!item?.streaming || item.streamID !== args.streamID) return { status: "unavailable" }
       if (!separate && active.has(id)) deferredViews.add(id)
-      return action === "remote_frame" ? (item.remoteFrame ?? { status: "unavailable" }) : { status: "paused" }
+      if (action === "remote_view") return { status: "paused", accepted: args.resume === true }
+      // Rune's binary transport only forwards dimensions and frame_seq.
+      // Live.broadcast numbers real frames from 1. Zero means no dispatch.
+      return item.remoteFrame ? { ...item.remoteFrame, frame_seq: 0 } : { status: "unavailable" }
     }
     if (switching.has(id) || panelBusy.has(id) || (!separate && active.has(id)) || (!choosing && current()?.rendering))
       throw new Error("Wait for the current Blender operation to finish.")
@@ -1124,6 +1133,7 @@ export function createWorkspace(
       outputs: string[] = [],
       memory?: number,
       cancel?: AbortSignal,
+      commit?: () => void,
     ) {
       const item = instances.get(id)
       if (memory !== undefined && (!item?.selected || !Number.isInteger(memory) || memory < 64 || memory > 1048576))
@@ -1262,6 +1272,9 @@ export function createWorkspace(
           await record(id, "rollback", { ...recovery, checkpoint_ms })
           return { ...out, rollback: recovery }
         }
+        // From here on cancellation cannot undo the edit. Mark the job before
+        // cleanup or capture, independently of how the caller shapes its result.
+        commit?.()
         if (point) rmSync(point.file, { force: true })
         await files?.cleanup()
         if (item.recovery) {

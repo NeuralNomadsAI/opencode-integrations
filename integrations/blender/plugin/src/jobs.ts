@@ -10,6 +10,7 @@ type Job = {
   started: number
   finished?: number
   state: string
+  committed?: true
   controller: AbortController
   done?: Promise<void>
   result?: unknown
@@ -18,9 +19,22 @@ type Job = {
 export function createJobs() {
   const jobs = new Map<string, Job>()
   function summary(j: Job) {
-    return { id: j.id, origin: j.origin, kind: j.kind, state: j.state, started: j.started, finished: j.finished }
+    return {
+      id: j.id,
+      origin: j.origin,
+      kind: j.kind,
+      state: j.state,
+      committed: j.committed,
+      started: j.started,
+      finished: j.finished,
+    }
   }
-  function start(owner: string, kind: string, run: (signal: AbortSignal) => Promise<unknown>, origin?: Origin) {
+  function start(
+    owner: string,
+    kind: string,
+    run: (signal: AbortSignal, commit: () => void) => Promise<unknown>,
+    origin?: Origin,
+  ) {
     const previous = [...jobs.values()].filter((j) => j.owner === owner)
     if (previous.some((j) => !j.finished)) throw new Error("A Blender job is already running in this conversation.")
     for (const old of previous.slice(0, -31)) jobs.delete(old.id)
@@ -35,7 +49,11 @@ export function createJobs() {
     }
     jobs.set(job.id, job)
     job.done = Promise.resolve()
-      .then(() => run(job.controller.signal))
+      .then(() =>
+        run(job.controller.signal, () => {
+          job.committed = true
+        }),
+      )
       .then((result) => {
         job.result = result
         job.state = (result as { status?: string })?.status === "failed" ? "failed" : "done"

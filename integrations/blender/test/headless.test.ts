@@ -10,11 +10,13 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs"
+import { stripTypeScriptTypes } from "node:module"
 import { connect } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
+import { runInNewContext } from "node:vm"
 import { startFakeHost } from "../../../packages/testing/src/index.ts"
 import { readPackage } from "../plugin/src/integration.ts"
 import { production } from "../plugin/src/production.ts"
@@ -357,6 +359,7 @@ bpy.context.scene.frame_set(2)`,
     const done = await host("jobs", { action: "wait", id: job.id })
     assert.equal(done.state, "cancelled", JSON.stringify(done))
     assert.ok(done.result.rollback.restored)
+    assert.equal(done.committed, undefined)
     const state = await call("execute_code", {
       read_only: true,
       code: "import bpy\nresult=[bpy.context.scene.frame_current,bpy.context.scene.frame_end]",
@@ -529,7 +532,7 @@ folder=pathlib.Path(${JSON.stringify(directory)})
 original=live.Live.pull
 def hold(self,commands,*args):
     if commands:
-        with (folder/'draws').open('a') as log: log.write('x')
+        with (folder/'draws').open('a') as log: log.write(commands[0]['kind'][0])
         for _ in range(1500):
             if (folder/'release').exists(): break
             time.sleep(.01)
@@ -553,7 +556,7 @@ live.Live.pull=hold`)
             !!((await p.rpc("panelAction", { sessionID, panelID, action: "status" })) as { viewPending: boolean })
               .viewPending,
         )
-        assert.equal((await draw([], true)).status, "paused")
+        assert.deepEqual(await draw([], true), { status: "paused", accepted: true })
       } finally {
         writeFileSync(release, "")
       }
@@ -561,7 +564,62 @@ live.Live.pull=hold`)
       assert.equal((late ? await draw([], true) : await request).status, "ready")
       assert.equal((await draw([])).status, "ready")
     }
-    assert.equal(readFileSync(draws, "utf8"), "xx")
+    assert.equal(readFileSync(draws, "utf8"), "gg")
+    // Run the real panel against the worker, including Rune's binary frame
+    // summary (no JSON status or custom fields survive this transport).
+    const changed = { Connect() {} }
+    const cn = {
+      context: () => ({ sessionId: sessionID }),
+      contextChanged: changed,
+      plugin: {
+        changed,
+        action: async () => ({ result: await p.rpc("panelAction", { sessionID, panelID, action: "status" }) }),
+      },
+      viewport: {
+        input: (args: object) => p.rpc("viewportInput", { sessionID, ...args }),
+        frame: async (args: object) => {
+          const { width, frame_seq } = (await p.rpc("viewportFrame", { sessionID, ...args })) as {
+            width: number
+            frame_seq: number
+          }
+          return { width, frame_seq }
+        },
+      },
+    }
+    const source = readFileSync(new URL("../plugin/panel/init.ts", import.meta.url), "utf8")
+    const panel = runInNewContext(
+      `${stripTypeScriptTypes(source)}
+      ;({start() {
+        live=true; liveInstance=state.instanceID; streamID=${JSON.stringify(streamID)}
+        clock={quality:640}; remote={combined:true,commands:[]}
+      },input,refresh:()=>act("status"),idle:()=>!busy && !remote?.busy,paused:()=>remote?.paused})`,
+      { module: {}, require: () => cn },
+    )
+    await waitFor(panel.idle)
+    panel.start()
+    for (const kind of ["pause", "grid"]) {
+      const count = statSync(draws).size
+      rmSync(release, { force: true })
+      const marker = join(directory, kind)
+      const edit = script(`import pathlib,time
+pathlib.Path(${JSON.stringify(marker)}).touch()
+for _ in range(1500):
+    if pathlib.Path(${JSON.stringify(release)}).exists(): break
+    time.sleep(.01)`)
+      try {
+        await waitFor(() => existsSync(marker))
+        panel.input(kind)
+        await waitFor(() => panel.idle() && panel.paused())
+        assert.equal(statSync(draws).size, count)
+      } finally {
+        writeFileSync(release, "")
+      }
+      assert.equal((await edit).status, "executed")
+      await panel.refresh()
+      await waitFor(panel.idle)
+      assert.equal(statSync(draws).size, count + 1)
+    }
+    assert.equal(readFileSync(draws, "utf8"), "ggpg")
   } finally {
     await p.cleanup()
     rmSync(directory, { recursive: true, force: true })
@@ -601,6 +659,60 @@ it("recovers the scene and retains backups when a failed postcondition loses the
       code: "import bpy\nresult=bpy.data.objects['Cube'].location.x",
     })
     assert.equal(JSON.parse(String(check.content)).result, 0)
+  } finally {
+    await p.cleanup()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+it("reports late cancellation during recovery capture for scripts and unwrapped mesh results", {
+  skip: !blender,
+  timeout: 60000,
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "blender-commit-"))
+  const p = await loadPlugin({ location: { directory }, options: { blenderExecutable: blender } })
+  const call = async (name: string, args: Record<string, unknown>) =>
+    JSON.parse(String((await p.tool(`blender_${name}`, args)).content))
+  const marker = join(directory, "saving"),
+    release = join(directory, "release")
+  try {
+    await call("hosts", { headless: "start_factory" })
+    await call("hosts", { headless: "recovery", enabled: true })
+    const code = `import bpy,pathlib,time
+def hold(*args):
+    pathlib.Path(${JSON.stringify(marker)}).touch()
+    for _ in range(1500):
+        if pathlib.Path(${JSON.stringify(release)}).exists(): break
+        time.sleep(.01)
+bpy.app.handlers.save_pre.append(hold)
+bpy.data.objects['Cube'].location.x += 1`
+    for (const mesh of [false, true]) {
+      rmSync(marker, { force: true })
+      rmSync(release, { force: true })
+      const { id } = mesh
+        ? await call("hosts", {
+            headless: "bmesh",
+            background: true,
+            params: { object: "Cube", steps: [{ op: "triangulate" }] },
+          })
+        : await call("execute_code", { background: true, code })
+      const control = (action: string) => call("hosts", { headless: "jobs", params: { action, id } })
+      try {
+        await waitFor(() => existsSync(marker))
+        assert.equal((await control("cancel")).committed, true)
+      } finally {
+        writeFileSync(release, "")
+      }
+      const done = await control("wait")
+      assert.equal(done.state, "cancelled")
+      assert.equal(done.committed, true)
+      if (mesh) assert.equal(done.result.after.faces, 12)
+      const check = await call("execute_code", {
+        read_only: true,
+        code: "import bpy\no=bpy.data.objects['Cube']\nresult=[o.location.x,len(o.data.polygons)]",
+      })
+      assert.deepEqual(check.result, [1, mesh ? 12 : 6])
+    }
   } finally {
     await p.cleanup()
     rmSync(directory, { recursive: true, force: true })

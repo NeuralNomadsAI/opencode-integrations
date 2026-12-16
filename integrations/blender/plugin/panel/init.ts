@@ -31,8 +31,11 @@ async function pull(view) {
   view.busy = true
   try {
     do {
-      const commands = view.commands
-      view.commands = []
+      // Keep a refused batch separate from later gestures (32 per request).
+      // A replacement stream gets a new view and cannot inherit the retry.
+      const commands = view.retry || view.commands
+      if (view.retry) view.retry = null
+      else view.commands = []
       // Playback polls continuously. Only dim for an actual interaction, not
       // for each successive playback frame.
       const freeze = view.playing && commands.length === 1 && commands[0].kind === "pause"
@@ -51,6 +54,11 @@ async function pull(view) {
         const frame = await cn.viewport.frame({ integration: "blender", streamID, commands, moving })
         if (view !== remote || !live) return
         if (!frame?.width || frame.status === "unavailable") throw new Error()
+        if (frame.frame_seq === 0) {
+          view.retry = commands
+          view.paused = true
+          return
+        }
         acceptClock({ ...clock, quality: frame.width })
         if (view.stop) break
         continue
@@ -75,6 +83,7 @@ async function pull(view) {
       }
       if (view !== remote || !live) return
       if (result?.status === "paused") {
+        if (result.accepted === false && commands.length) view.retry = commands
         view.paused = true
         view.preparing = false
         pendingWidth = 0
@@ -101,7 +110,7 @@ async function pull(view) {
     view.busy = false
     view.updating = false
     if (view === remote && view.stop) void stream(false)
-    else if (view === remote && live && !drag) void act("status")
+    else if (view === remote && live && (!drag || view.paused)) void act("status")
   }
 }
 async function stream(enable: boolean) {
@@ -216,7 +225,6 @@ async function act(action: string, payload = {}) {
       drag = null
       pendingWidth = 0
       pendingMode3D = ""
-      if (remote) remote.commands = []
     }
     if (action === "budget" || !state.budget?.active) {
       budgetDraft = {}

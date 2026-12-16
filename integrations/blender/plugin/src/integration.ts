@@ -693,7 +693,7 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
           }
           if ((name !== "spatial" && name !== "generate") || params.apply || args.background === true)
             await assert(context, PERMISSIONS.executeCode, [`blender.${action}`], JSON.parse(JSON.stringify(params)))
-          const run = (signal?: AbortSignal) => {
+          const run = (signal?: AbortSignal, commit?: () => void) => {
             unchanged()
             return workspace.run(context.sessionID, async () => {
               const live = workspace.fence(context.sessionID)
@@ -715,6 +715,7 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
                 [],
                 undefined,
                 signal,
+                commit,
               )
               return out.status === "failed" ? out : out.result
             })
@@ -1004,7 +1005,7 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
           return { status: "failed", message: String(error) }
         }
       }
-      const execute = async (signal?: AbortSignal) => {
+      const execute = async (signal?: AbortSignal, commit?: () => void) => {
         const ctx = signal ? { ...context, signal } : context
         const live = held ?? (await ticket(ctx))
         if (!live.bound.methods.includes("execute_code")) throw new HostError("method_disabled", "")
@@ -1022,6 +1023,7 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
                 outputs,
                 args.memory_mb as number | undefined,
                 signal,
+                commit,
               )
         return args.iteration ? iterate(ctx, out, args.iteration as Record<string, unknown>, !!signal) : out
       }
@@ -1031,9 +1033,9 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
           jobs.start(
             context.sessionID,
             "script",
-            (signal) => {
+            (signal, commit) => {
               checkTarget()
-              return workspace.run(context.sessionID, () => execute(signal))
+              return workspace.run(context.sessionID, () => execute(signal, commit))
             },
             workspace.origin(context.sessionID),
           ),
