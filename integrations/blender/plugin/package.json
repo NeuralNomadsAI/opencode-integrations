@@ -1,6 +1,6 @@
 {
   "name": "@neuralnomads/opencode-blender",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "OpenCode for Blender: lets OpenCode read and change an open Blender scene through an authenticated local host, with typed edits, inspection, verification renders and background renders.",
   "license": "MIT AND GPL-3.0-or-later",
   "type": "module",
@@ -61,10 +61,10 @@
     "host": {
       "app": "blender",
       "protocol": 1,
-      "range": "^0.5.0",
+      "range": "^0.6.0",
       "appVersions": ">=5.3",
-      "payload": "host/blender/opencode_link-0.5.0.zip",
-      "sha256": "b8ce9b3bd4dc89b4d94003ea1d04e7ea59af5724ab2f60e16d513b481bc3cf50"
+      "payload": "host/blender/opencode_link-0.6.0.zip",
+      "sha256": "049af89c3bb9fa33d6a4d829a50bbf85f8c1664d1800884345695483506d6350"
     }
   }
 }

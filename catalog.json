@@ -22,17 +22,17 @@
     {
       "id": "blender",
       "package": "@neuralnomads/opencode-blender",
-      "range": "^0.5",
+      "range": "^0.6",
       "displayName": "OpenCode for Blender",
       "family": "native",
       "plugin": "neuralnomads.blender",
       "rpc": "neuralnomads.blender",
       "summary": {
-        "en": "Read and change the scene open in Blender through the OpenCode Link add-on: typed changes as one undo step, inspection of the running Blender, verification and background renders.",
-        "fr": "Lire et modifier la scène ouverte dans Blender grâce à l'extension OpenCode Link : changements typés en un pas d'annulation, inspection du Blender lancé, rendus de vérification et en arrière-plan."
+        "en": "Inspect and edit scenes in desktop or background Blender, preview them in CodeNomad, verify saved files and run isolated renders.",
+        "fr": "Inspecter et modifier des scènes dans Blender avec ou sans interface, les prévisualiser dans CodeNomad, vérifier les fichiers enregistrés et lancer des rendus isolés."
       },
       "app": { "name": "Blender", "versions": ">=5.3" },
-      "host": { "protocol": 1, "range": "^0.5.0" },
+      "host": { "protocol": 1, "range": "^0.6.0" },
       "docs": "https://github.com/NeuralNomadsAI/opencode-integrations/blob/main/integrations/blender/plugin/README.md",
       "status": "preview",
       "sources": { "git": ["github:NeuralNomadsAI/opencode-integrations#main::path:integrations/blender/plugin"] }
