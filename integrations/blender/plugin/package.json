@@ -1,7 +1,7 @@
 {
   "name": "@neuralnomads/opencode-blender",
   "version": "0.6.0",
-  "description": "OpenCode for Blender: lets OpenCode read and change an open Blender scene through an authenticated local host, with typed edits, inspection, verification renders and background renders.",
+  "description": "Use official Blender 5.3+ from OpenCode in a desktop window or private background session, with a CodeNomad viewport, scene checks and isolated renders.",
   "license": "MIT AND GPL-3.0-or-later",
   "type": "module",
   "keywords": [
@@ -24,9 +24,13 @@
   "files": [
     "dist",
     "methods",
-    "programs",
+    "panel",
+    "programs/*.py",
     "host",
     "README.md",
+    "GUIDE.fr.md",
+    "CHANGELOG.md",
+    "METHODS.md",
     "NOTICE.md",
     "LICENSE"
   ],
