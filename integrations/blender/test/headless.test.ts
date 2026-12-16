@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { connect } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -592,7 +592,7 @@ it("keeps a pending edit, live frames, jobs and renders attached to their own sc
   }
 })
 
-it("rejects stale .blend writes from another worker, including panel saves", {
+it("rejects stale .blend writes, cache keys and desktop transfers from another worker", {
   skip: !blender,
   timeout: 60000,
 }, async () => {
@@ -606,6 +606,17 @@ it("rejects stale .blend writes from another worker, including panel saves", {
     await p.tool("blender_execute_code", { code: "import bpy\nbpy.context.scene['owner']='A'" })
     await p.tool("blender_save")
     const saved = readFileSync(file)
+    const stale = (headless: string, args = {}) => p.tool("blender_hosts", { headless, ...args }, "ses_one")
+    const spec = { name: "shared", recipe: "v1", include_scene: true }
+    await stale("plan", spec)
+    await stale("claim", spec)
+    await assert.rejects(stale("publish", spec), /changed on disk/)
+    await assert.rejects(stale("lookup", spec), /changed on disk/)
+    await stale("recovery", { enabled: true })
+    await assert.rejects(stale("transfer"), /changed on disk/)
+    const state = JSON.parse(String((await stale("status")).content))
+    assert.equal(state.worker.phase, "ready")
+    assert.equal(state.recovery.enabled, true)
     await assert.rejects(p.tool("blender_save", {}, "ses_one"), /changed on disk/)
     assert.match(
       JSON.stringify(await p.rpc("panelAction", { sessionID: "ses_one", panelID, action: "save" })),
@@ -613,6 +624,75 @@ it("rejects stale .blend writes from another worker, including panel saves", {
     )
     assert.deepEqual(readFileSync(file), saved)
     await p.tool("blender_save", { path: join(directory, "copy.blend") }, "ses_one")
+  } finally {
+    await p.cleanup()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+it("holds rollback outputs across a failed edit and lets the other worker save afterwards", {
+  skip: !blender,
+  timeout: 60000,
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "blender-lock-"))
+  const p = await loadPlugin({ location: { directory }, options: { blenderExecutable: blender } })
+  const file = join(directory, "shared.blend")
+  const started = join(directory, "editing")
+  const finish = join(directory, "finish")
+  try {
+    await p.tool("blender_hosts", { headless: "start_factory" })
+    await p.tool("blender_hosts", { headless: "start_factory" }, "ses_one")
+    const save = () => p.tool("blender_save", {}, "ses_one")
+    await p.tool("blender_save", { path: file }, "ses_one")
+    const before = readFileSync(file)
+    await p.tool("blender_execute_code", { code: "import bpy\nbpy.context.scene['owner']='B'" }, "ses_one")
+    const edit = p.tool("blender_execute_code", {
+      rollback_files: ["shared.blend"],
+      code: `import pathlib,time
+pathlib.Path(${JSON.stringify(started)}).touch()
+for _ in range(500):
+    if pathlib.Path(${JSON.stringify(finish)}).exists(): break
+    time.sleep(.02)
+raise ValueError("failed A")`,
+    })
+    try {
+      for (let i = 0; i < 200 && !existsSync(started); i++) await delay(25)
+      assert.ok(existsSync(started))
+      await assert.rejects(save(), /Another Blender is writing/)
+    } finally {
+      writeFileSync(finish, "")
+      assert.ok(JSON.parse(String((await edit).content)).rollback.restored)
+    }
+    assert.deepEqual(readFileSync(file), before)
+    await save()
+    assert.notDeepEqual(readFileSync(file), before)
+  } finally {
+    await p.cleanup()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+it("does not start an edit when a slow checkpoint consumes the conversation deadline", {
+  skip: !blender,
+  timeout: 30000,
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "blender-deadline-"))
+  const p = await loadPlugin({ location: { directory }, options: { blenderExecutable: blender } })
+  const marker = join(directory, "ran")
+  try {
+    await p.tool("blender_hosts", { headless: "start_factory" })
+    await p.tool("blender_execute_code", {
+      code: `import bpy,time
+def slow(*args):
+    bpy.app.handlers.save_pre.remove(slow)
+    time.sleep(1.2)
+bpy.app.handlers.save_pre.append(slow)`,
+    })
+    await p.rpc("panelAction", { sessionID: "ses_test", panelID, action: "budget", payload: { seconds: 1 } })
+    await assert.rejects(
+      p.tool("blender_execute_code", { code: `import pathlib\npathlib.Path(${JSON.stringify(marker)}).touch()` }),
+      /deadline reached before/,
+    )
+    assert.equal(existsSync(marker), false)
   } finally {
     await p.cleanup()
     rmSync(directory, { recursive: true, force: true })

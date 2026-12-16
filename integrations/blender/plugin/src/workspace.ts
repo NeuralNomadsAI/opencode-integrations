@@ -304,6 +304,10 @@ export function createWorkspace(
     }
   }
 
+  async function diskVersion(item: Instance, path: string, revision?: number): Promise<string> {
+    return JSON.parse(await item.worker.viewport({ internal: "disk_version", path, revision }))
+  }
+
   async function saveCheckpoint(item: Instance, path: string) {
     await mkdir(dirname(path), { recursive: true })
     const saved = JSON.parse(await item.worker.viewport({ internal: "checkpoint", path }))
@@ -731,7 +735,15 @@ export function createWorkspace(
           if (w.playing) throw new Error("Pause playback before fingerprinting the scene.")
           if (w.file && !w.dirty) {
             scene = JSON.stringify([w.file, w.frame, w.version, w.profile])
-            return await cachedDelivery(existing, scene, w.file)
+            const file = w.file
+            const version = await diskVersion(existing, file, w.revision)
+            return await cachedDelivery(existing, scene, {
+              file,
+              verify: async () => {
+                if ((await diskVersion(existing, file, w.revision)) !== version)
+                  throw new Error("Scene changed during fingerprinting.")
+              },
+            })
           }
           if (!existing.sceneKey || existing.sceneKey.revision !== w.revision || existing.sceneKey.frame !== w.frame)
             existing.sceneKey = { token: randomUUID(), revision: w.revision ?? 0, frame: w.frame ?? 0 }
@@ -739,7 +751,11 @@ export function createWorkspace(
         }
         return await cachedDelivery(existing, scene)
       }
-      async function cachedDelivery(existing: Instance | undefined, scene: string, sceneFile?: string) {
+      async function cachedDelivery(
+        existing: Instance | undefined,
+        scene: string,
+        sceneFile?: { file: string; verify: () => Promise<void> },
+      ) {
         const dependencies: string[] = []
         if (existing && scene && args.recipe) {
           const health = await program(id, existing, "health", { files: true })
@@ -793,6 +809,7 @@ export function createWorkspace(
           const file = worker.status().file
           const revision = worker.status().revision
           if (!file) throw new Error("Missing file.")
+          const version = await diskVersion(existing, file, revision)
           const key = `blender-launch-${randomUUID().replaceAll("-", "")}`
           await worker.open(key)
           const deadline = Date.now() + 45000
@@ -812,30 +829,37 @@ export function createWorkspace(
           const bound = defaults.registry.binding(id)
           if (!bound || bound.offerID !== offerID)
             throw new Error("Desktop attachment changed. Background instance kept.")
-          const proof = (await requestHost(
-            bound.endpoint,
-            "execute_code",
-            {
-              script_handle: bound.scriptHandle,
-              read_only: true,
-              code: `import os, bpy\nresult = bool(bpy.data.filepath) and os.path.samefile(bpy.data.filepath, ${JSON.stringify(file)})`,
-            },
-            { timeoutMs: 10000, signal },
-          )) as { result?: unknown }
-          if (proof.result !== true || defaults.registry.binding(id)?.scriptHandle !== bound.scriptHandle)
-            throw new Error("Desktop document identity not confirmed. Background instance kept.")
+          try {
+            const proof = (await requestHost(
+              bound.endpoint,
+              "execute_code",
+              {
+                script_handle: bound.scriptHandle,
+                read_only: true,
+                code: `import os, bpy\nresult = bool(bpy.data.filepath) and os.path.samefile(bpy.data.filepath, ${JSON.stringify(file)}) and repr(_oc_disk_version) == ${JSON.stringify(version)}`,
+              },
+              { timeoutMs: 10000, signal },
+            )) as { result?: unknown }
+            if (proof.result !== true)
+              throw new Error("Desktop document identity not confirmed. Background instance kept.")
+            await worker.refresh()
+            if (
+              (await diskVersion(existing, file, revision)) !== version ||
+              signal?.aborted ||
+              worker.status().dirty ||
+              worker.status().file !== file ||
+              worker.status().revision !== revision ||
+              defaults.registry.binding(id)?.offerID !== bound.offerID ||
+              defaults.registry.binding(id)?.scriptHandle !== bound.scriptHandle
+            )
+              throw new Error("Transfer target changed. Background instance kept.")
+          } catch (error) {
+            if (defaults.registry.binding(id)?.offerID === bound.offerID) defaults.registry.detach(id)
+            throw error
+          }
+          await worker.stop()
           await defaults.attachments.remember(id)
           await record(id, "transfer")
-          await worker.refresh()
-          if (
-            signal?.aborted ||
-            worker.status().dirty ||
-            worker.status().file !== file ||
-            worker.status().revision !== revision ||
-            defaults.registry.binding(id)?.scriptHandle !== bound.scriptHandle
-          )
-            throw new Error("Transfer target changed. Background instance kept.")
-          await worker.stop()
           await existing.recovery?.clear()
           const pool = pools.get(id)
           pool?.delete(existing.name)
@@ -1081,115 +1105,135 @@ export function createWorkspace(
       if (!item?.selected && outputs.length) throw new Error("File rollback requires a private background worker.")
       if (!item?.selected) return run()
       const limits = budget.remaining(id)
-      if (limits.remaining_s !== undefined) timeoutSeconds = Math.min(timeoutSeconds ?? 3600, limits.remaining_s)
       if (limits.memory_mb) memory = Math.min(memory ?? limits.memory_mb, limits.memory_mb)
       const started = Date.now()
       if (item.recovery) await item.worker.refresh()
-      const files = outputs.length ? await protectFiles(reader.location.directory, outputs) : undefined
-      const reuse =
-        item.recovery &&
-        item.captured === stamp(item) &&
-        !item.worker.status().playing &&
-        !item.worker.status().extensionsRunning
-      let point = reuse
-        ? undefined
-        : await checkpoint(item).catch(async (error) => {
-            await files?.cleanup()
-            throw error
-          })
-      const retainPoint = async () => {
-        if (!point) {
-          if (!item.recovery) throw new Error("Recovery point unavailable.")
-          point = { id: randomUUID(), file: (await item.recovery.restore()).file }
-        }
-        item.checkpoints.push(point)
-        return point
-      }
-      const rollback = async (stopWorker: boolean) => {
-        const snapshot = await retainPoint()
-        if (stopWorker) await item.worker.abortEdit()
-        await files?.restore()
-        return restore(id, item, snapshot)
-      }
-      const checkpoint_ms = Date.now() - started
-      let out: Record<string, unknown>
-      let timer: ReturnType<typeof setTimeout> | undefined
-      let expired = false
-      let interrupted = false
-      let abort: (() => void) | undefined
-      if (memory) {
-        try {
-          await item.worker.viewport({ internal: "memory", mb: memory })
-        } catch (error) {
-          await files?.cleanup()
-          if (point) rmSync(point.file, { force: true })
-          throw error
-        }
-      }
+      const files = outputs.length
+        ? await protectFiles(
+            reader.location.directory,
+            outputs,
+            JSON.parse(await item.worker.viewport({ internal: "rollback_python" })),
+          )
+        : undefined
       try {
-        const cancellation = cancel
-          ? new Promise<never>((_, reject) => {
-              abort = () => {
-                interrupted = true
-                reject(new Error("Blender job cancelled."))
-              }
-              cancel.addEventListener("abort", abort, { once: true })
-              if (cancel.aborted) abort()
+        const reuse =
+          item.recovery &&
+          item.captured === stamp(item) &&
+          !item.worker.status().playing &&
+          !item.worker.status().extensionsRunning
+        let point = reuse
+          ? undefined
+          : await checkpoint(item).catch(async (error) => {
+              await files?.cleanup()
+              throw error
             })
-          : undefined
-        out = timeoutSeconds
-          ? await Promise.race([
-              ...(cancellation ? [cancellation] : []),
-              ...(interrupted ? [] : [run()]),
-              new Promise<never>((_, reject) => {
-                timer = setTimeout(() => {
-                  expired = true
-                  reject(new Error("Script deadline exceeded."))
-                }, timeoutSeconds * 1000)
-              }),
-            ])
-          : await run()
-      } catch (error) {
-        if (interrupted || expired || memory || item.worker.status().phase === "closed") {
-          const path = await rollback(true)
-          await record(id, "recovery", {
-            error: interrupted ? "cancel" : expired ? "deadline" : memory ? "limited edit" : "closed",
-            path,
-          })
-          return { status: "failed", message: String(error), rollback: { restored: true, path, files: outputs } }
+        const retainPoint = async () => {
+          if (!point) {
+            if (!item.recovery) throw new Error("Recovery point unavailable.")
+            point = { id: randomUUID(), file: (await item.recovery.restore()).file }
+          }
+          item.checkpoints.push(point)
+          return point
         }
-        const snapshot = await retainPoint()
-        throw new Error(`${String(error)}. Outcome uncertain; recovery snapshot: ${snapshot.file}`)
+        const rollback = async (stopWorker: boolean) => {
+          const snapshot = await retainPoint()
+          if (stopWorker) await item.worker.abortEdit()
+          await files?.restore()
+          return restore(id, item, snapshot)
+        }
+        const checkpoint_ms = Date.now() - started
+        let out: Record<string, unknown>
+        let timer: ReturnType<typeof setTimeout> | undefined
+        let expired = false
+        let interrupted = false
+        let abort: (() => void) | undefined
+        if (memory) {
+          try {
+            await item.worker.viewport({ internal: "memory", mb: memory })
+          } catch (error) {
+            await files?.cleanup()
+            if (point) rmSync(point.file, { force: true })
+            throw error
+          }
+        }
+        const remaining = budget.status(id).remaining_s
+        if (remaining === 0) {
+          try {
+            if (memory) await item.worker.viewport({ internal: "memory", mb: 0 })
+          } finally {
+            if (point) rmSync(point.file, { force: true })
+            await files?.cleanup()
+          }
+          throw new Error("Production deadline reached before the edit started.")
+        }
+        const timeout = remaining === undefined ? timeoutSeconds : Math.min(timeoutSeconds ?? 3600, remaining)
+        try {
+          const cancellation = cancel
+            ? new Promise<never>((_, reject) => {
+                abort = () => {
+                  interrupted = true
+                  reject(new Error("Blender job cancelled."))
+                }
+                cancel.addEventListener("abort", abort, { once: true })
+                if (cancel.aborted) abort()
+              })
+            : undefined
+          out = timeout
+            ? await Promise.race([
+                ...(cancellation ? [cancellation] : []),
+                new Promise<never>((_, reject) => {
+                  timer = setTimeout(() => {
+                    expired = true
+                    reject(new Error("Script deadline exceeded."))
+                  }, timeout * 1000)
+                }),
+                ...(interrupted ? [] : [run()]),
+              ])
+            : await run()
+        } catch (error) {
+          if (interrupted || expired || memory || item.worker.status().phase === "closed") {
+            const path = await rollback(true)
+            await record(id, "recovery", {
+              error: interrupted ? "cancel" : expired ? "deadline" : memory ? "limited edit" : "closed",
+              path,
+            })
+            return { status: "failed", message: String(error), rollback: { restored: true, path, files: outputs } }
+          }
+          const snapshot = await retainPoint()
+          throw new Error(`${String(error)}. Outcome uncertain; recovery snapshot: ${snapshot.file}`)
+        } finally {
+          if (abort) cancel?.removeEventListener("abort", abort)
+          clearTimeout(timer)
+        }
+        if (memory) {
+          try {
+            await item.worker.viewport({ internal: "memory", mb: 0 })
+          } catch (error) {
+            const path = await rollback(true)
+            throw new Error(`Memory limit reset failed; recovered ${path}: ${error}`)
+          }
+        }
+        if (out.status === "failed") {
+          const path = await rollback(false)
+          await record(id, "rollback", { path, checkpoint_ms })
+          return { ...out, rollback: { restored: true, path, files: outputs } }
+        }
+        if (point) rmSync(point.file, { force: true })
+        await files?.cleanup()
+        if (item.recovery) {
+          try {
+            await capture(item)
+            out.recovery = { ...item.recoveryStats, reused_checkpoint: reuse }
+          } catch (error) {
+            item.captured = undefined
+            out.recovery = { error: String(error) }
+          }
+        }
+        await record(id, "edit", { checkpoint_ms, reused_checkpoint: reuse, elapsed_ms: Date.now() - started })
+        return out
       } finally {
-        if (abort) cancel?.removeEventListener("abort", abort)
-        clearTimeout(timer)
+        await files?.release()
       }
-      if (memory) {
-        try {
-          await item.worker.viewport({ internal: "memory", mb: 0 })
-        } catch (error) {
-          const path = await rollback(true)
-          throw new Error(`Memory limit reset failed; recovered ${path}: ${error}`)
-        }
-      }
-      if (out.status === "failed") {
-        const path = await rollback(false)
-        await record(id, "rollback", { path, checkpoint_ms })
-        return { ...out, rollback: { restored: true, path, files: outputs } }
-      }
-      if (point) rmSync(point.file, { force: true })
-      await files?.cleanup()
-      if (item.recovery) {
-        try {
-          await capture(item)
-          out.recovery = { ...item.recoveryStats, reused_checkpoint: reuse }
-        } catch (error) {
-          item.captured = undefined
-          out.recovery = { error: String(error) }
-        }
-      }
-      await record(id, "edit", { checkpoint_ms, reused_checkpoint: reuse, elapsed_ms: Date.now() - started })
-      return out
     },
     async frame(id: string, streamID?: unknown) {
       if (!(await defaults.bindings.snapshot(id))) throw new Error("Cannot verify conversation ownership.")

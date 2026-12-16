@@ -215,7 +215,10 @@ failure restores a fresh copy. A `timeout_s` deadline on a writable headless scr
 (default 120s) terminates only its worker and reloads a checkpoint in a new one.
 Ambiguous transport errors keep the checkpoint for manual recovery.
 `rollback_files` can protect up to 16 explicitly named existing regular files
-inside the project. Other files, subprocesses and add-on state are outside rollback.
+inside the project. An isolated helper using Blender's bundled Python reserves
+these outputs from backup through commit or restoration, even if the worker
+is terminated. Competing plugin saves and renders must retry after release.
+External writers, other files, subprocesses and add-on state are outside rollback.
 After restoring, re-read `blender_context` and choose a destination with `blender_save`.
 
 **Iterations.** `{"headless":"snapshot","preview":true,"note":"First pass"}` saves
@@ -226,7 +229,8 @@ timings, saves, render starts, and recoveries. Scripts are not logged.
 **Desktop handoff.** `transfer` saves dirty or untitled scenes under a fresh
 project name, opens desktop Blender, waits up to 45 seconds for the matching
 OpenCode Link launch key and file name, attaches, then closes the worker.
-If Link fails to confirm the document the worker remains available. `open`
+The loaded disk version must match before launch, on desktop and before retiring
+the worker. On mismatch the worker and its recovery point remain available. `open`
 instead intentionally keeps both copies running.
 
 **Extension adapters.** `extensions` lists enabled modules, adapter availability,
@@ -293,7 +297,8 @@ recipe, file contents and declared dependency hashes. Hashing streams files
 asynchronously. Include every source, seed, device and configuration affecting
 the result; only use for deterministic recipes. Set `include_scene:true` on both
 lookup and publication to include the active file hash, frame, Blender version
-and profile. Unsaved scenes use a conservative per-worker revision token; edits
+and profile. A saved scene must still match its loaded disk version before and
+after hashing. Unsaved scenes use a conservative per-worker revision token; edits
 and restarts invalidate it. Undeclared external files are not tracked.
 No cache lookup on ordinary edits.
 

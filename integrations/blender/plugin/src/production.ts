@@ -150,7 +150,7 @@ export function production(directory: string) {
     snapshot?: string,
     signal?: AbortSignal,
     scene = "",
-    sceneFile?: string,
+    sceneFile?: { file: string; verify: () => Promise<void> },
     dependencies: string[] = [],
   ) {
     const items = read()
@@ -227,13 +227,9 @@ export function production(directory: string) {
             sources.push([local, await fingerprint(file, true)])
           }
         }
-        key = digest([
-          name,
-          args.recipe,
-          hashes,
-          sources,
-          ...(scene ? [scene, sceneFile ? await fingerprint(sceneFile, true) : null] : []),
-        ])
+        const sceneHash = sceneFile ? await fingerprint(sceneFile.file, true) : null
+        await sceneFile?.verify()
+        key = digest([name, args.recipe, hashes, sources, ...(scene ? [scene, sceneHash] : [])])
       }
       if (action === "lookup") {
         if (!key) throw new Error("Provide a reproducible recipe.")

@@ -229,6 +229,17 @@ def main():
                             value = extensions.describe()
                         elif action == "extension":
                             value = extensions.call(params["module"],params["operation"],params["args"])
+                        elif action == "rollback_python":
+                            binary = "python.exe" if os.name == "nt" else "python%d.%d" % sys.version_info[:2]
+                            value = os.path.join(sys.prefix, "bin", binary)
+                        elif action == "disk_version":
+                            version = session.app.disk_version()
+                            if (not version or version != session.app._disk_version or
+                                    bpy.data.filepath != params["path"] or dirty() or
+                                    session.app.revision() != params["revision"]):
+                                raise RuntimeError("Scene or .blend changed on disk. Reload or save under another name.")
+                            # Preserve full-width file IDs and nanosecond timestamps through JSON.
+                            value = repr(version)
                         elif action == "checkpoint":
                             path = params["path"]
                             with session.app.quiet():
