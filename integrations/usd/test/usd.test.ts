@@ -281,6 +281,24 @@ it("rejects an empty ovstage/bin as incomplete and times out stalled runtime ins
     assert.equal(hasValidRuntime(runtimeDir), false)
     assert.deepEqual(inspectHost(env, process.platform), { kind: "not-found" })
 
+    // A partial legacy ovstage/bin with only plugins/ must also be rejected.
+    mkdirSync(join(runtimeDir, "ovstage", "bin", "plugins"), { recursive: true })
+    assert.equal(hasValidRuntime(runtimeDir), false)
+
+    // A mismatched .complete version must fail even when legacy ovstage DLLs exist.
+    writeFileSync(join(runtimeDir, "ovstage", "bin", "ovstage.dll"), "")
+    writeFileSync(join(runtimeDir, "ovstage", "bin", "ovstage-dynamic.dll"), "")
+    writeFileSync(join(runtimeDir, "ovstage", "bin", "ovstage_history.dll"), "")
+    assert.equal(hasValidRuntime(runtimeDir), true)
+    writeFileSync(join(runtimeDir, "ovstage", ".complete"), "0.3.0\n")
+    assert.equal(hasValidRuntime(runtimeDir), false)
+
+    // A mismatched ovrtx .complete version must also be rejected.
+    writeFileSync(join(runtimeDir, "ovstage", ".complete"), "0.4.0\n")
+    assert.equal(hasValidRuntime(runtimeDir), true)
+    writeFileSync(join(runtimeDir, "ovrtx", ".complete"), "0.6.0\n")
+    assert.equal(hasValidRuntime(runtimeDir), false)
+
     const started = Date.now()
     await assert.rejects(
       runInstallRuntimeProcess(process.execPath, runtimeDir, env, 150, ["-e", "setTimeout(() => {}, 30000)"]),

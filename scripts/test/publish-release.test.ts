@@ -1,11 +1,12 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { test } from "node:test"
 import {
   type CreateReleaseInput,
   ensureRelease,
+  extractExactTagRef,
   parseArgs,
   type ReleaseApi,
   type ReleaseAsset,
@@ -73,7 +74,9 @@ function makeApi(options: {
             id: 99,
             draft: input.draft,
             target_commitish: input.sha,
-            assets: input.assets.map((path, index) => makeAsset(basename(path), { id: index + 1 })),
+            assets: input.assets.map((path, index) =>
+              makeAsset(basename(path), { id: index + 1, size: statSync(path).size }),
+            ),
           }),
         ]
       }
@@ -266,4 +269,30 @@ test("rejects missing, empty, and duplicate-basename local assets", () => {
     rmSync(dirA, { recursive: true, force: true })
     rmSync(dirB, { recursive: true, force: true })
   }
+})
+
+test("extractExactTagRef handles GitHub prefix-match arrays without failing on sibling tags", () => {
+  const exact = { ref: `refs/tags/${TAG}`, object: { type: "commit", sha: SHA } }
+  const sibling = { ref: `refs/tags/${TAG}-rc.1`, object: { type: "commit", sha: OTHER_SHA } }
+  assert.equal(extractExactTagRef([sibling], TAG), null)
+  assert.deepEqual(extractExactTagRef([sibling, exact], TAG), { type: "commit", sha: SHA })
+  assert.deepEqual(extractExactTagRef(exact, TAG), { type: "commit", sha: SHA })
+  assert.equal(extractExactTagRef(sibling, TAG), null)
+})
+
+test("fails before publishing if a draft asset size differs from the local file", () => {
+  withAssets(["app.exe"], (assets) => {
+    const { api, calls } = makeApi({
+      afterCreate: (input) => [
+        makeRelease({
+          id: 88,
+          draft: true,
+          target_commitish: input.sha,
+          assets: [makeAsset("app.exe", { size: statSync(assets[0] as string).size + 1 })],
+        }),
+      ],
+    })
+    assert.throws(() => ensureRelease({ repo: REPO, tag: TAG, sha: SHA, assets }, api), /size .* does not match local/)
+    assert.ok(!calls.includes("publish:88"))
+  })
 })

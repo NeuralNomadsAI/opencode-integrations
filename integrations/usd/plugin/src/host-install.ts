@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { delimiter, join } from "node:path"
 
@@ -76,18 +76,36 @@ export function resolveUsdPrevisBinary(
   return null
 }
 
+const OVSTAGE_VERSION = "0.4.0"
+const OVRTX_VERSION = "0.7.0"
+
+function readMarker(path: string): string | null {
+  if (!existsSync(path)) return null
+  try {
+    return readFileSync(path, "utf8").trim()
+  } catch {
+    return ""
+  }
+}
+
 export function hasValidRuntime(runtimeDir: string): boolean {
   const ovrtx = join(runtimeDir, "ovrtx", "bin")
   const ovstage = join(runtimeDir, "ovstage", "bin")
+  const ovstageMarker = readMarker(join(runtimeDir, "ovstage", ".complete"))
   const hasOvstage =
-    existsSync(ovstage) &&
-    (existsSync(join(runtimeDir, "ovstage", ".complete")) ||
-      existsSync(join(ovstage, "ovstage.dll")) ||
-      existsSync(join(ovstage, "libovstage.so")) ||
-      existsSync(join(ovstage, "plugins")))
+    ovstageMarker !== null
+      ? existsSync(ovstage) && ovstageMarker === OVSTAGE_VERSION
+      : existsSync(ovstage) &&
+        existsSync(join(ovstage, "plugins")) &&
+        ((existsSync(join(ovstage, "ovstage.dll")) &&
+          existsSync(join(ovstage, "ovstage-dynamic.dll")) &&
+          existsSync(join(ovstage, "ovstage_history.dll"))) ||
+          readdirSync(ovstage).some((name) => name.endsWith(".so") || name.includes(".so.")))
+  const ovrtxMarker = readMarker(join(runtimeDir, "ovrtx", ".complete"))
   const hasShaders = existsSync(join(ovrtx, "cache", "shadercache", "vulkan", "gpu_foundation", "common", "version"))
   const hasMdl = existsSync(join(ovrtx, "library", "mdl", "Base", "OmniPBR.mdl"))
-  return existsSync(ovrtx) && hasOvstage && hasShaders && hasMdl
+  const hasOvrtx = existsSync(ovrtx) && hasShaders && hasMdl && (ovrtxMarker === null || ovrtxMarker === OVRTX_VERSION)
+  return hasOvstage && hasOvrtx
 }
 
 function readInstalledVersion(dataDir: string, runtimeDir: string): string | null {

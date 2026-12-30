@@ -74,19 +74,25 @@ export function parseArgs(argv: string[]): EnsureReleaseOptions {
   return { repo, tag, sha, assets }
 }
 
-function validateLocalAssets(assets: string[]): string[] {
-  const names = new Set<string>()
+function validateLocalAssets(assets: string[]): Map<string, number> {
+  const sizes = new Map<string, number>()
   for (const path of assets) {
     const info = statSync(path)
     if (!info.isFile() || info.size <= 0) throw new Error(`Asset must be a non-empty regular file: ${path}`)
     const name = basename(path)
-    if (names.has(name)) throw new Error(`Duplicate asset basename: ${name}`)
-    names.add(name)
+    if (sizes.has(name)) throw new Error(`Duplicate asset basename: ${name}`)
+    sizes.set(name, info.size)
   }
-  return [...names].sort()
+  return sizes
 }
 
-function checkAssets(actual: ReleaseAsset[], expectedNames: string[], tag: string, label: string) {
+function checkAssets(
+  actual: ReleaseAsset[],
+  expectedSizes: Map<string, number>,
+  tag: string,
+  label: string,
+  matchExactSize: boolean,
+) {
   for (const asset of actual) {
     if (asset.state !== "uploaded" || asset.size <= 0) {
       throw new Error(
@@ -94,12 +100,45 @@ function checkAssets(actual: ReleaseAsset[], expectedNames: string[], tag: strin
       )
     }
   }
+  const expectedNames = [...expectedSizes.keys()].sort()
   const actualNames = actual.map((asset) => asset.name).sort()
   if (actualNames.length !== expectedNames.length || actualNames.some((name, index) => name !== expectedNames[index])) {
     throw new Error(
       `${label} release ${tag} assets [${actualNames.join(", ")}] do not match expected [${expectedNames.join(", ")}]`,
     )
   }
+  if (matchExactSize) {
+    for (const asset of actual) {
+      const expected = expectedSizes.get(asset.name)
+      if (asset.size !== expected) {
+        throw new Error(
+          `${label} release ${tag} asset ${asset.name} size ${asset.size} does not match local file size ${expected}`,
+        )
+      }
+    }
+  }
+}
+
+export function extractExactTagRef(payload: unknown, tag: string): { type: string; sha: string } | null {
+  const expectedRef = `refs/tags/${tag}`
+  let entry: { ref?: string; object?: { type?: string; sha?: string } } | undefined
+  if (Array.isArray(payload)) {
+    entry = payload.find(
+      (item): item is { ref?: string; object?: { type?: string; sha?: string } } =>
+        !!item && typeof item === "object" && (item as { ref?: string }).ref === expectedRef,
+    )
+    if (!entry) return null
+  } else if (payload && typeof payload === "object") {
+    const candidate = payload as { ref?: string; object?: { type?: string; sha?: string } }
+    if (candidate.ref && candidate.ref !== expectedRef) return null
+    entry = candidate
+  } else {
+    throw new Error(`Tag ref ${tag} returned an unexpected response`)
+  }
+  if (!entry.object?.sha || !entry.object.type) {
+    throw new Error(`Tag ref ${tag} has no target SHA`)
+  }
+  return { type: entry.object.type, sha: entry.object.sha }
 }
 
 export function ensureRelease(options: EnsureReleaseOptions, api: ReleaseApi): EnsureReleaseResult {
@@ -108,7 +147,7 @@ export function ensureRelease(options: EnsureReleaseOptions, api: ReleaseApi): E
   const sha = options.sha.toLowerCase()
   if (!SHA_PATTERN.test(sha)) throw new Error(`Invalid commit SHA: ${options.sha}`)
 
-  const expectedNames = validateLocalAssets(options.assets)
+  const expectedSizes = validateLocalAssets(options.assets)
   const matches = api.listReleasesByTag(options.tag)
   const tagCommit = api.getTagCommit(options.tag)
 
@@ -132,7 +171,7 @@ export function ensureRelease(options: EnsureReleaseOptions, api: ReleaseApi): E
         `Existing release ${options.tag} target_commitish is ${existing.target_commitish}, expected ${sha}`,
       )
     }
-    checkAssets(existing.assets, expectedNames, options.tag, "Existing")
+    checkAssets(existing.assets, expectedSizes, options.tag, "Existing", false)
     return { action: "reused", tag: options.tag, url: existing.html_url }
   }
 
@@ -154,7 +193,7 @@ export function ensureRelease(options: EnsureReleaseOptions, api: ReleaseApi): E
   if (!draft.draft) {
     throw new Error(`Expected newly created release ${options.tag} to be a draft before verification`)
   }
-  checkAssets(draft.assets, expectedNames, options.tag, "Draft")
+  checkAssets(draft.assets, expectedSizes, options.tag, "Draft", true)
   const published = api.publishDraft(draft.id)
   return { action: "created", tag: options.tag, url: published.html_url }
 }
@@ -162,6 +201,7 @@ export function ensureRelease(options: EnsureReleaseOptions, api: ReleaseApi): E
 function gh(args: string[]): string {
   return execFileSync("gh", args, {
     encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   })
 }
@@ -175,9 +215,18 @@ function isNotFound(error: unknown): boolean {
 function createGhApi(repo: string): ReleaseApi {
   return {
     listReleasesByTag(tag) {
-      const pages = gh(["api", "--paginate", "--slurp", `repos/${repo}/releases?per_page=100`])
-      const parsed = JSON.parse(pages) as ReleaseRecord[][]
-      return parsed.flat().filter((release) => release.tag_name === tag)
+      const output = gh([
+        "api",
+        "--paginate",
+        `repos/${repo}/releases?per_page=100`,
+        "--jq",
+        ".[] | {id, tag_name, target_commitish, draft, html_url, assets: [(.assets // [])[] | {id, name, state, size}]}",
+      ])
+      return output
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as ReleaseRecord)
+        .filter((release) => release.tag_name === tag)
     },
     getTagCommit(tag) {
       const encodedTag = encodeURIComponent(tag)
@@ -188,11 +237,11 @@ function createGhApi(repo: string): ReleaseApi {
         if (isNotFound(error)) return null
         throw error
       }
-      const ref = JSON.parse(refText) as { object?: { type?: string; sha?: string } }
-      if (!ref.object?.sha) throw new Error(`Tag ref ${tag} has no target SHA`)
-      if (ref.object.type === "commit") return ref.object.sha.toLowerCase()
-      if (ref.object.type === "tag") {
-        const tagText = gh(["api", `repos/${repo}/git/tags/${ref.object.sha}`])
+      const target = extractExactTagRef(JSON.parse(refText), tag)
+      if (!target) return null
+      if (target.type === "commit") return target.sha.toLowerCase()
+      if (target.type === "tag") {
+        const tagText = gh(["api", `repos/${repo}/git/tags/${target.sha}`])
         const tagObj = JSON.parse(tagText) as { object?: { type?: string; sha?: string } }
         if (tagObj.object?.type === "commit" && tagObj.object.sha) return tagObj.object.sha.toLowerCase()
       }

@@ -65,16 +65,39 @@ fn marker_matches(path: &Path, expected: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn has_valid_ovstage_dir(ovstage_dir: &Path) -> bool {
+fn has_ovstage_legacy_files(ovstage_dir: &Path) -> bool {
     let bin = ovstage_dir.join("bin");
-    bin.is_dir()
-        && (marker_matches(&ovstage_dir.join(COMPLETE_MARKER), OVSTAGE_VERSION)
-            || bin.join("ovstage.dll").is_file()
-            || bin.join("libovstage.so").is_file()
-            || bin.join("plugins").is_dir())
+    if !bin.is_dir() || !bin.join("plugins").is_dir() {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        bin.join("ovstage.dll").is_file()
+            && bin.join("ovstage-dynamic.dll").is_file()
+            && bin.join("ovstage_history.dll").is_file()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::read_dir(&bin)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    entry.path().is_file() && (name.ends_with(".so") || name.contains(".so."))
+                })
+            })
+            .unwrap_or(false)
+    }
 }
 
-fn has_valid_ovrtx_dir(ovrtx_dir: &Path) -> bool {
+fn has_valid_ovstage_dir(ovstage_dir: &Path) -> bool {
+    let marker = ovstage_dir.join(COMPLETE_MARKER);
+    if marker.exists() {
+        return ovstage_dir.join("bin").is_dir() && marker_matches(&marker, OVSTAGE_VERSION);
+    }
+    has_ovstage_legacy_files(ovstage_dir)
+}
+
+fn has_ovrtx_content(ovrtx_dir: &Path) -> bool {
     let ovrtx = ovrtx_dir.join("bin");
     let has_shaders = ovrtx
         .join("cache")
@@ -91,6 +114,17 @@ fn has_valid_ovrtx_dir(ovrtx_dir: &Path) -> bool {
         .join("OmniPBR.mdl")
         .exists();
     ovrtx.is_dir() && has_shaders && has_mdl
+}
+
+fn has_valid_ovrtx_dir(ovrtx_dir: &Path) -> bool {
+    if !has_ovrtx_content(ovrtx_dir) {
+        return false;
+    }
+    let marker = ovrtx_dir.join(COMPLETE_MARKER);
+    if marker.exists() {
+        return marker_matches(&marker, OVRTX_VERSION);
+    }
+    true
 }
 
 fn has_valid_runtime(root: &Path) -> Option<RuntimePaths> {
@@ -134,9 +168,11 @@ fn sweep_stale_staging(dest: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with(STAGING_PREFIX) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(STAGING_PREFIX) {
             let _ = fs::remove_dir_all(entry.path());
+        } else if (name.starts_with("ovstage-") || name.starts_with("ovrtx-")) && name.ends_with(".zip") {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -241,7 +277,7 @@ where
             "ovstage",
             OVSTAGE_VERSION,
             OVSTAGE_URL,
-            has_valid_ovstage_dir,
+            has_ovstage_legacy_files,
             &fetch_and_extract,
         )?;
     }
@@ -252,7 +288,7 @@ where
             "ovrtx",
             OVRTX_VERSION,
             OVRTX_URL,
-            has_valid_ovrtx_dir,
+            has_ovrtx_content,
             &fetch_and_extract,
         )?;
     }
@@ -263,6 +299,7 @@ where
 }
 
 pub fn install_runtime(dest: &Path) -> Result<RuntimePaths> {
+    child_proc::bind_self_to_kill_on_close_job();
     install_runtime_with(dest, download_and_extract)
 }
 
@@ -316,6 +353,7 @@ mod child_proc {
     }
 
     unsafe extern "system" {
+        fn GetCurrentProcess() -> Handle;
         fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
         fn SetInformationJobObject(
             job: Handle,
@@ -326,6 +364,8 @@ mod child_proc {
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
     }
+
+    static SELF_JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 
     pub(super) struct ChildJob(Handle);
 
@@ -369,11 +409,28 @@ mod child_proc {
         }
     }
 
+    // Assigning usd-previs itself to a kill-on-close Job Object before spawning puts
+    // every child and grandchild into the job atomically inside CreateProcessW.
+    pub(super) fn bind_self_to_kill_on_close_job() -> bool {
+        SELF_JOB
+            .get_or_init(|| {
+                let job = ChildJob::new().ok()?;
+                job.assign(unsafe { GetCurrentProcess() }).ok()?;
+                let handle = job.0 as usize;
+                std::mem::forget(job);
+                Some(handle)
+            })
+            .is_some()
+    }
+
     pub(super) fn run_managed_command(cmd: &mut Command, context: &str) -> Result<ExitStatus> {
         cmd.creation_flags(CREATE_NO_WINDOW);
+        let self_bound = SELF_JOB.get().is_some_and(|v| v.is_some());
         let job = ChildJob::new().with_context(|| format!("{context}: création du job"))?;
         let mut child = cmd.spawn().with_context(|| context.to_string())?;
-        if let Err(err) = job.assign(child.as_raw_handle()) {
+        if let Err(err) = job.assign(child.as_raw_handle())
+            && !self_bound
+        {
             let _ = child.kill();
             let _ = child.wait();
             return Err(err).with_context(|| format!("{context}: attachement au job"));
@@ -387,12 +444,12 @@ mod child_proc {
 #[cfg(target_os = "linux")]
 mod child_proc {
     use anyhow::{Context, Result};
-    use std::ffi::c_int;
+    use std::ffi::{c_int, c_ulong};
     use std::os::unix::process::CommandExt;
     use std::process::{Command, ExitStatus};
 
     const PR_SET_PDEATHSIG: c_int = 1;
-    const SIGKILL: c_int = 9;
+    const SIGKILL: c_ulong = 9;
 
     unsafe extern "C" {
         fn prctl(option: c_int, ...) -> c_int;
@@ -400,11 +457,15 @@ mod child_proc {
         fn _exit(status: c_int) -> !;
     }
 
+    pub(super) fn bind_self_to_kill_on_close_job() -> bool {
+        false
+    }
+
     pub(super) fn run_managed_command(cmd: &mut Command, context: &str) -> Result<ExitStatus> {
         let parent_pid = std::process::id() as c_int;
         unsafe {
             cmd.pre_exec(move || {
-                if prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 {
+                if prctl(PR_SET_PDEATHSIG, SIGKILL, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if getppid() != parent_pid {
@@ -424,6 +485,10 @@ mod child_proc {
 mod child_proc {
     use anyhow::{Context, Result};
     use std::process::{Command, ExitStatus};
+
+    pub(super) fn bind_self_to_kill_on_close_job() -> bool {
+        false
+    }
 
     pub(super) fn run_managed_command(cmd: &mut Command, context: &str) -> Result<ExitStatus> {
         cmd.status().with_context(|| context.to_string())
@@ -510,8 +575,17 @@ mod tests {
     fn populate_component(url: &str, archive: &Path, out_dir: &Path) -> Result<()> {
         fs::write(archive, b"fake-zip")?;
         if url == OVSTAGE_URL {
-            fs::create_dir_all(out_dir.join("bin"))?;
-            fs::write(out_dir.join("bin").join("ovstage.dll"), b"dll")?;
+            fs::create_dir_all(out_dir.join("bin").join("plugins"))?;
+            #[cfg(target_os = "windows")]
+            {
+                fs::write(out_dir.join("bin").join("ovstage.dll"), b"dll")?;
+                fs::write(out_dir.join("bin").join("ovstage-dynamic.dll"), b"dll")?;
+                fs::write(out_dir.join("bin").join("ovstage_history.dll"), b"dll")?;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                fs::write(out_dir.join("bin").join("libovstage.so"), b"so")?;
+            }
         } else {
             let shaders = out_dir
                 .join("bin")
@@ -577,10 +651,41 @@ mod tests {
         let orphan = dir.path.join(format!("{STAGING_PREFIX}orphan"));
         fs::create_dir_all(&orphan).expect("orphan staging");
         fs::write(orphan.join("archive.zip"), b"stale").expect("orphan zip");
+        fs::write(dir.path.join("ovstage-0.4.0.zip"), b"legacy-ovstage").expect("legacy zip");
+        fs::write(dir.path.join("ovrtx-0.7.0.zip"), b"legacy-ovrtx").expect("legacy zip");
 
         install_runtime_with(&dir.path, populate_component).expect("repair install");
         assert!(has_valid_runtime(&dir.path).is_some());
         assert!(staging_entries(&dir.path).is_empty());
+    }
+
+    #[test]
+    fn partial_legacy_ovstage_and_mismatched_complete_markers_are_rejected_and_replaced() {
+        let dir = make_temp_dir("markers");
+        fs::create_dir_all(dir.path.join("ovstage").join("bin").join("plugins")).expect("plugins only");
+        assert!(!has_valid_ovstage_dir(&dir.path.join("ovstage")));
+        #[cfg(target_os = "windows")]
+        {
+            fs::write(dir.path.join("ovstage").join("bin").join("ovstage.dll"), b"dll").expect("partial dll");
+            assert!(!has_valid_ovstage_dir(&dir.path.join("ovstage")));
+        }
+
+        // Valid content with an outdated .complete marker must still be rejected and replaced.
+        let staging = make_temp_dir("seed");
+        install_runtime_with(&staging.path, populate_component).expect("seed");
+        fs::write(staging.path.join("ovstage").join(COMPLETE_MARKER), "0.3.0\n").expect("old ovstage marker");
+        fs::write(staging.path.join("ovrtx").join(COMPLETE_MARKER), "0.6.0\n").expect("old ovrtx marker");
+        assert!(has_valid_runtime(&staging.path).is_none());
+        install_runtime_with(&staging.path, populate_component).expect("upgrade install");
+        assert!(marker_matches(
+            &staging.path.join("ovstage").join(COMPLETE_MARKER),
+            OVSTAGE_VERSION
+        ));
+        assert!(marker_matches(
+            &staging.path.join("ovrtx").join(COMPLETE_MARKER),
+            OVRTX_VERSION
+        ));
+        assert!(has_valid_runtime(&staging.path).is_some());
     }
 
     #[test]
