@@ -167,7 +167,7 @@ jobs:
           - os: windows-latest
             ovstage_url: https://github.com/NVIDIA-Omniverse/ovstage/releases/download/v0.4.0/ovstage%400.4.0.1794520352.987892c3.windows-x86_64.zip
             ovrtx_url: https://github.com/NVIDIA-Omniverse/ovrtx/releases/download/v0.7.0/ovrtx%400.7.0.1794596436.0f2886e1.windows-x86_64.zip
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             ovstage_url: https://github.com/NVIDIA-Omniverse/ovstage/releases/download/v0.4.0/ovstage%400.4.0.1794520352.987892c3.manylinux_2_35_x86_64.zip
             ovrtx_url: https://github.com/NVIDIA-Omniverse/ovrtx/releases/download/v0.7.0/ovrtx%400.7.0.1794596436.0f2886e1.manylinux_2_35_x86_64.zip
     steps:
