@@ -212,6 +212,11 @@ function isNotFound(error: unknown): boolean {
   return err.status === 404 || /\bHTTP 404\b|\(404\)|\bNot Found\b/i.test(text)
 }
 
+export function publishDraftArgs(repo: string, id: number): string[] {
+  // Lowercase -f keeps "false" as the string enum GitHub expects on PATCH release.
+  return ["api", "-X", "PATCH", `repos/${repo}/releases/${id}`, "-F", "draft=false", "-f", "make_latest=false"]
+}
+
 function createGhApi(repo: string): ReleaseApi {
   return {
     listReleasesByTag(tag) {
@@ -274,7 +279,7 @@ function createGhApi(repo: string): ReleaseApi {
       }
     },
     publishDraft(id) {
-      const output = gh(["api", "-X", "PATCH", `repos/${repo}/releases/${id}`, "-F", "draft=false"])
+      const output = gh(publishDraftArgs(repo, id))
       return JSON.parse(output) as ReleaseRecord
     },
   }

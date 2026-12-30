@@ -8,6 +8,7 @@ import {
   ensureRelease,
   extractExactTagRef,
   parseArgs,
+  publishDraftArgs,
   type ReleaseApi,
   type ReleaseAsset,
   type ReleaseRecord,
@@ -295,4 +296,17 @@ test("fails before publishing if a draft asset size differs from the local file"
     assert.throws(() => ensureRelease({ repo: REPO, tag: TAG, sha: SHA, assets }, api), /size .* does not match local/)
     assert.ok(!calls.includes("publish:88"))
   })
+})
+
+test("publishDraftArgs keeps published drafts from becoming the latest release", () => {
+  assert.deepEqual(publishDraftArgs(REPO, 42), [
+    "api",
+    "-X",
+    "PATCH",
+    `repos/${REPO}/releases/42`,
+    "-F",
+    "draft=false",
+    "-f",
+    "make_latest=false",
+  ])
 })
