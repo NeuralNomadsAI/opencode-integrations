@@ -163,6 +163,7 @@ class BlenderApp(object):
         self.reload_request = None
         self._jobs = queue.Queue()
         self._running = None  # (host method, monotonic start) of the main-thread job running now
+        self.render_frame = None
         self._quiet = 0
         # A hot reload carries the revision over: the document did not change.
         self._revision = process_state().__dict__.pop("revision", 0)
@@ -423,10 +424,12 @@ class BlenderApp(object):
     def running(self):
         """Any thread: the request Blender's main thread is running now, and since how long (status method)."""
         current = self._running
+        frame = self.render_frame
+        render = {} if frame is None else {"render_frame": frame}
         if current is None:
-            return {"busy": False, "queued": self._jobs.qsize()}
+            return {"busy": False, "queued": self._jobs.qsize(), **render}
         label, since = current
-        return {"busy": True, "running": label, "seconds": round(time.monotonic() - since, 1), "queued": self._jobs.qsize()}
+        return {"busy": True, "running": label, "seconds": round(time.monotonic() - since, 1), "queued": self._jobs.qsize(), **render}
 
     def drain(self, budget=0.05):
         """Runs queued requests on the main thread (timer in the interface, pump in background mode)."""

@@ -1,39 +1,174 @@
+import { randomUUID } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
 import type { AttachmentStorage } from "./attachments.ts"
 import { isRendering, listTasks } from "./tasks.ts"
 
 // All conversations and Locations in this OpenCode daemon share the same slots.
-const shared = globalThis as { __ocBlenderLoad?: { workers: number; launches: number } }
+type Lease = {
+  id: string
+  owner?: string
+  directory?: string
+  phase: "starting" | "ready" | "stopping"
+  updated: number
+  rendering?: boolean
+  frame?: number
+  exited?: () => boolean
+}
+type Pool = { leases: Set<Lease>; queue: Set<() => void>; renderQueue: Set<string>; service: string }
+const shared = globalThis as { __ocBlenderLoad?: { workers: number; launches: number }; __ocBlenderPool?: Pool }
 shared.__ocBlenderLoad ??= { workers: 0, launches: 0 }
 const load = shared.__ocBlenderLoad
+shared.__ocBlenderPool ??= {
+  leases: new Set<Lease>(),
+  queue: new Set<() => void>(),
+  renderQueue: new Set<string>(),
+  service: randomUUID(),
+}
+const pool = shared.__ocBlenderPool
 const ceiling = (key: string, fallback: number) => {
   const n = Number(process.env[key])
   return Number.isInteger(n) && n > 0 ? n : fallback
 }
 const workers = ceiling("NEURALNOMADS_BLENDER_MAX_WORKERS", 4)
 const renders = ceiling("NEURALNOMADS_BLENDER_MAX_RENDERS", 2)
-export function resources() {
-  const rendering = listTasks().filter(isRendering).length
-  return { workers: load.workers, max_workers: workers, renders: rendering + load.launches, max_renders: renders }
+function release(lease: Lease) {
+  if (!pool.leases.delete(lease)) return
+  load.workers--
+  pool.queue.values().next().value?.()
 }
-export function reserveWorker(replacing = false) {
-  if (!replacing && load.workers >= workers)
-    throw new Error("Blender worker limit reached. Suspend or stop an idle instance.")
-  load.workers++
-  let released = false
-  return () => {
-    if (!released) {
-      released = true
-      load.workers--
-    }
+
+// Only a confirmed exit of the exact ChildProcess can reclaim a missed close.
+// Blender's main thread may be silent throughout an entire render.
+function reconcile() {
+  for (const lease of pool.leases) if (lease.exited?.()) release(lease)
+}
+
+export function resources(owner?: string) {
+  reconcile()
+  const rendering = listTasks().filter(isRendering).length
+  const at = Date.now()
+  const slots = [...pool.leases].map((l) => ({
+    id: l.id,
+    phase: l.phase,
+    local: !!owner && l.owner === owner,
+    rendering: !!l.rendering,
+    updated: l.updated,
+    silent: at - l.updated > 60000,
+  }))
+  return {
+    scope: "daemon",
+    service: pool.service,
+    at,
+    workers: load.workers,
+    max_workers: workers,
+    slots,
+    untracked_workers: load.workers - slots.length,
+    waiting: pool.queue.size,
+    renders: rendering + load.launches,
+    max_renders: renders,
+    render_launches: load.launches,
+    waiting_renders: pool.renderQueue.size,
+    render_waiting_here: !!owner && pool.renderQueue.has(owner),
+    worker_renders: slots.filter((s) => s.rendering).length,
   }
 }
-export async function renderSlot<T>(fn: () => Promise<T>) {
-  if (resources().renders >= renders) throw new Error("Render capacity reached. Wait for a job to finish.")
+export function workerRenders(directory: string, owner: string) {
+  return [...pool.leases]
+    .filter((l) => l.directory === directory && l.rendering)
+    .map((l) => ({ slot: l.id, local: l.owner === owner, frame: l.frame }))
+}
+export function reserveWorker(owner?: string) {
+  reconcile()
+  return allocate(owner)
+}
+function allocate(owner?: string) {
+  if (load.workers >= workers) throw new Error("Blender worker limit reached. See hosts(resources) for daemon slots.")
+  const lease: Lease = { id: randomUUID(), owner, phase: "starting", updated: Date.now() }
+  pool.leases.add(lease)
+  load.workers++
+  return Object.assign(() => release(lease), { lease })
+}
+
+export function acquireWorker(
+  owner: string,
+  signal: AbortSignal,
+  timeout = ceiling("NEURALNOMADS_BLENDER_WAIT_MS", 60000),
+  onWait?: () => () => void,
+) {
+  return new Promise<ReturnType<typeof reserveWorker>>((resolve, reject) => {
+    signal.throwIfAborted()
+    reconcile()
+    if (load.workers < workers) return resolve(reserveWorker(owner))
+    if (pool.queue.size >= 64) throw new Error("Blender capacity queue full.")
+    const leave = onWait?.()
+    if (signal.aborted) {
+      leave?.()
+      signal.throwIfAborted()
+    }
+    function finish(error?: unknown) {
+      if (!pool.queue.delete(wake)) return
+      clearTimeout(timer)
+      clearInterval(check)
+      signal.removeEventListener("abort", cancel)
+      leave?.()
+      if (error !== undefined) reject(error)
+      else resolve(allocate(owner))
+    }
+    function wake() {
+      if (load.workers < workers) finish()
+    }
+    const cancel = () => finish(signal.reason ?? new Error("Cancelled."))
+    const timer = setTimeout(
+      () =>
+        finish(
+          new Error(
+            `Blender capacity timeout after ${timeout} ms (${load.workers}/${workers} daemon workers). Check hosts(resources).`,
+          ),
+        ),
+      timeout,
+    )
+    // Older plugin instances can release an anonymous slot without signalling us.
+    const check = setInterval(() => {
+      reconcile()
+      if (pool.queue.values().next().value === wake) wake()
+    }, 1000)
+    pool.queue.add(wake)
+    signal.addEventListener("abort", cancel, { once: true })
+  })
+}
+export async function renderSlot<T>(
+  fn: (transfer: () => void) => Promise<T>,
+  wait?: { owner: string; signal: AbortSignal },
+) {
+  wait?.signal.throwIfAborted()
+  if ((wait && pool.renderQueue.size) || resources().renders >= renders) {
+    if (!wait) throw new Error("Render capacity reached. Wait for a job to finish.")
+    const { owner, signal } = wait
+    if (pool.renderQueue.has(owner) || pool.renderQueue.size >= 64)
+      throw new Error("Render queue full or already waiting.")
+    pool.renderQueue.add(owner)
+    const until = Date.now() + ceiling("NEURALNOMADS_BLENDER_WAIT_MS", 60000)
+    try {
+      // Isolated renders can finish in another process without an exit event here.
+      let backoff = 100
+      while (pool.renderQueue.values().next().value !== owner || resources().renders >= renders) {
+        await delay(Math.min(backoff, until - Date.now()), undefined, { signal })
+        if (Date.now() >= until) throw new Error("Blender render capacity timeout.")
+        backoff = Math.min(1000, backoff * 2)
+      }
+    } finally {
+      pool.renderQueue.delete(owner)
+    }
+  }
   load.launches++
+  let transferred = false
   try {
-    return await fn()
+    return await fn(() => {
+      if (!transferred) load.launches--
+      transferred = true
+    })
   } finally {
-    load.launches--
+    if (!transferred) load.launches--
   }
 }
 

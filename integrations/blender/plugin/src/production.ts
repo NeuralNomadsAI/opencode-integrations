@@ -85,7 +85,11 @@ export function production(directory: string) {
   }
   async function intact(version: Version) {
     if ((await fingerprint(version.file)) !== version.sha256) return false
-    for (const artifact of version.artifacts ?? []) {
+    if (!version.artifacts?.length) return true
+    // Windows can return different casing or expand a short project path.
+    // Resolve only the project prefix, keeping links inside the delivery detectable.
+    const project = await realpath(directory)
+    for (const artifact of version.artifacts) {
       const base = `${version.file}.files`
       const target = resolve(base, artifact.path)
       const local = relative(base, target)
@@ -94,7 +98,7 @@ export function production(directory: string) {
         isAbsolute(local) ||
         target !== artifact.file ||
         !lstatSync(target).isFile() ||
-        (await realpath(target)) !== target ||
+        (await realpath(target)) !== resolve(project, relative(directory, target)) ||
         (await fingerprint(target, true)) !== artifact.sha256
       )
         return false

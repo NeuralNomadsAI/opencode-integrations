@@ -30,6 +30,7 @@ export type RenderTask = RenderStart & {
   origin?: Origin
   id: string
   owner?: string
+  directory?: string
   started: number
   cancelled?: boolean
   finished?: number
@@ -58,6 +59,18 @@ export function addTask(start: RenderStart, owner?: string, origin?: Origin): Re
 
 export const getTask = (id: string) => tasks.get(id)
 export const listTasks = () => [...tasks.values()]
+
+// Panel redraws can be triggered by several views in the same tick. Avoid
+// rereading a 256 KiB log for each one. Explicit task queries stay uncached.
+const previews = new WeakMap<RenderTask, { at: number; status: ReturnType<typeof taskStatus> }>()
+export function panelTaskStatus(task: RenderTask) {
+  const cached = previews.get(task)
+  if (cached && ["done", "failed", "cancelled"].includes(cached.status.state)) return cached.status
+  if (cached && !task.finished && !task.cancelled && Date.now() - cached.at < 250) return cached.status
+  const status = taskStatus(task)
+  previews.set(task, { at: Date.now(), status })
+  return status
+}
 
 export async function waitTask(task: RenderTask, until: number, signal: AbortSignal) {
   let interval = task.reused ? 8 : task.kind === "still" ? 40 : 200

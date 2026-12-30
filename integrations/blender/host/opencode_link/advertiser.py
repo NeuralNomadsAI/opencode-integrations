@@ -94,9 +94,20 @@ class Advertiser(object):
         return results
 
     def _loop(self):
+        retry = min(self._interval, 0.5)
         while not self._stop.is_set():
-            ready = self.advertise_once() is not None
-            self._stop.wait(self._interval if ready else min(self._interval, READY_POLL))
+            results = self.advertise_once()
+            if results is None:
+                delay = min(self._interval, READY_POLL)
+            elif any(r["outcome"] in ("accepted", "renewed") for r in results):
+                delay = self._interval
+                retry = min(self._interval, 0.5)
+            else:
+                # The service and the GUI can start in either order. Keep the
+                # same offer key and bound the retry rate during a long outage.
+                delay = retry
+                retry = min(self._interval, retry * 2)
+            self._stop.wait(delay)
 
     def stop(self, token, withdraw=True):
         """Stops renewing; withdraws the offer from every service with the token it was announced with."""

@@ -1,6 +1,6 @@
 {
   "name": "@neuralnomads/opencode-blender",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Use official Blender 5.3+ from OpenCode in a desktop window or private background session, with a CodeNomad viewport, scene checks and isolated renders.",
   "license": "MIT AND GPL-3.0-or-later",
   "type": "module",
@@ -65,10 +65,10 @@
     "host": {
       "app": "blender",
       "protocol": 1,
-      "range": "^0.6.0",
+      "range": "^0.6.1",
       "appVersions": ">=5.3",
-      "payload": "host/blender/opencode_link-0.6.0.zip",
-      "sha256": "049af89c3bb9fa33d6a4d829a50bbf85f8c1664d1800884345695483506d6350"
+      "payload": "host/blender/opencode_link-0.6.1.zip",
+      "sha256": "799df12c64ec958f11416aa022da197364ccc5e4f8ae8ea185c337b883550bf0"
     }
   }
 }

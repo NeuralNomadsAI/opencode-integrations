@@ -131,26 +131,35 @@ def main():
     paused_at = None
     dispatching = False
     @bpy.app.handlers.persistent
-    def render_started(*_):
+    def render_started(scene, *_):
         nonlocal paused_at
-        if dispatching and paused_at is None and live and (live.clients or live.remote):
+        if dispatching and paused_at is None:
             paused_at = time.monotonic()
-            with live.lock:
-                live.rendering = True
-            os.write(1, ("\n"+prefix+'{"rendering":true}\n').encode("ascii"))
+            if live:
+                with live.lock:
+                    live.rendering = True
+            render_frame(scene)
+
+    @bpy.app.handlers.persistent
+    def render_frame(scene, *_):
+        if dispatching and paused_at is not None:
+            data = json.dumps({"rendering": True, "frame": scene.frame_current})
+            os.write(1, ("\n"+prefix+data+"\n").encode("ascii"))
 
     bpy.app.handlers.render_init.append(render_started)
+    bpy.app.handlers.render_pre.append(render_frame)
     try:
         while not closed.is_set():
             dispatching = False  # Exclude the viewport's own Workbench fallback.
             if paused_at is not None:
                 elapsed = time.monotonic()-paused_at
-                if live.playing:
+                if live and live.playing:
                     live.start += elapsed
-                if live.remote:
+                if live and live.remote:
                     live.remote_time += elapsed
-                with live.lock:
-                    live.rendering = False
+                if live:
+                    with live.lock:
+                        live.rendering = False
                 paused_at = None
                 os.write(1, ("\n"+prefix+'{"rendering":false}\n').encode("ascii"))
             if extensions.running:
@@ -313,7 +322,7 @@ def main():
                 "failedAddons": failed,
             }
             requested = refresh.is_set()
-            if requested or (state != last and (not state["playing"] or not last or not last["playing"]
+            if requested or time.monotonic()-last_sent >= 10 or (state != last and (not state["playing"] or not last or not last["playing"]
                                                or state["reverse"] != last["reverse"] or time.monotonic()-last_sent>.4)):
                 last_sent = time.monotonic()
                 refresh.clear()
@@ -346,6 +355,8 @@ def main():
     finally:
         if render_started in bpy.app.handlers.render_init:
             bpy.app.handlers.render_init.remove(render_started)
+        if render_frame in bpy.app.handlers.render_pre:
+            bpy.app.handlers.render_pre.remove(render_frame)
         if live:
             live.enable(False)
         try:

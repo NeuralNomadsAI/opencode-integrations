@@ -2,7 +2,7 @@
 
 `@neuralnomads/opencode-blender` lets OpenCode read and change the scene open in Blender 5.3 or later. It is a `native` integration: the **OpenCode Link** add-on runs an authenticated host inside Blender, and the plugin sends it typed, revision-checked batches, fixed inspection and render programs, and (asking each time) Python code. No Blender documentation is bundled: the plugin asks the running Blender what it exposes and links the official documentation of its version.
 
-> **Development preview (0.6.0, `spec: 0`, RPC contract 1).** These instructions describe the local source tree. The headless changes are not a published release.
+> **Development preview (0.6.1, `spec: 0`, RPC contract 1).** These instructions describe the local source tree. The headless changes are not a published release.
 
 [Guide en français](GUIDE.fr.md) · [CodeNomad](#in-codenomad) · [Agent workflow](#agent-workflow) · [Tools by domain](#tools-by-domain) · [Troubleshooting](#troubleshooting) · [Changes](CHANGELOG.md)
 
@@ -48,7 +48,7 @@ registration. Save any active scene before restarting OpenCode to load the build
 
 ### Desktop setup (both installation methods)
 
-Upgrading from 0.5.x? Update the desktop OpenCode Link add-on to 0.6.0
+For desktop render progress, update the OpenCode Link add-on to 0.6.1
 alongside the plugin. Private workers load the matching version automatically.
 
 **Desktop Blender requires OpenCode Link installed and enabled.** For background-only use with official Blender 5.3+, skip this section: the integration loads its verified bundled Link inside the private process. A desktop window without Link cannot expose unsaved changes.

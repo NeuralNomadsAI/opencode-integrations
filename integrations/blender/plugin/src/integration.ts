@@ -278,7 +278,8 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
       app: APP,
       part: "OpenCode Link",
       partKind: "add-on",
-      noneOffered: "No Blender is offered: open Blender 5.3 or later with the OpenCode Link add-on enabled.",
+      noneOffered:
+        "No Blender is offered to this service. In Blender 5.3+, check OpenCode Link preferences: enable the add-on, verify the service name and offer status. Desktop discovery is independent of headless capacity.",
       installHint: `install OpenCode Link ${pkg.version} (blender_install_host) and restart Blender`,
     },
     registry,
@@ -357,7 +358,8 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
       workspace.guard(id)
       const state = workspace.status(id)
       if (state.mode === "headless" && state.worker) {
-        if (state.suspended || state.worker.phase === "closed") return workspace.control(id, "resume")
+        if (state.suspended || state.worker.phase === "closed")
+          return workspace.control(id, "resume", undefined, false, undefined, undefined, context.signal)
         return state
       }
       if (registry.binding(id)) return state
@@ -389,7 +391,7 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
         workspace.guard(id)
         return current
       }
-      const state = await workspace.control(id, "resume")
+      const state = await workspace.control(id, "resume", undefined, false, undefined, undefined, context.signal)
       workspace.pin(id)
       return state
     }
@@ -399,19 +401,41 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
     if (context.signal.aborted) throw new Error("Cancelled.")
     unchanged()
     if (mode === "auto" && registry.hosts().offers.length) return route(context, "interactive")
-    const state = await workspace.control(
-      id,
-      "start",
-      undefined,
-      false,
-      undefined,
-      undefined,
-      context.signal,
-      undefined,
-      unchanged,
-    )
-    workspace.pin(id)
-    return state
+    // Only an unbound auto request may take a late desktop offer, and only
+    // before acquiring a slot. Always run the regular ticket/permission path.
+    const desktop = new AbortController()
+    const offered = new Error("Desktop offered during capacity wait.")
+    const watchDesktop = () => {
+      const check = () => {
+        if (registry.hosts().offers.some((o) => o.protocol === "ok")) desktop.abort(offered)
+      }
+      const off = registry.onChange(check)
+      // An offer can arrive during ownership, budget or recovery reads.
+      check()
+      return off
+    }
+    try {
+      const state = await workspace.control(
+        id,
+        "start",
+        undefined,
+        false,
+        undefined,
+        undefined,
+        AbortSignal.any([context.signal, desktop.signal]),
+        undefined,
+        unchanged,
+        false,
+        mode === "auto" ? watchDesktop : undefined,
+      )
+      workspace.pin(id)
+      return state
+    } catch (error) {
+      if (error !== offered) throw error
+      context.signal.throwIfAborted()
+      unchanged()
+      return route(context, "interactive")
+    }
   }
   const object = { type: "object" as const }
   rpc.definition.methods.panelBundle = { input: object, output: object }
@@ -1122,47 +1146,54 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
         throw new Error("output is required to start a render (or give task).")
       const renderMode = await workspace.renderMode(context.sessionID)
       const privateWorker = workspace.host(context.sessionID) !== hostSession
-      const { task, preflight } = await renderSlot(async () => {
-        const budget = workspace.budget.remaining(context.sessionID)
-        const request = {
-          ...params,
-          budget,
-          renderMode,
-          private_worker: privateWorker,
-          persistent: params.persistent === true && privateWorker,
-        }
-        let output: unknown
-        if (
-          request.persistent &&
-          renderMode === "auto" &&
-          (params.unsaved ?? "refuse") === "refuse" &&
-          typeof params.output === "string" &&
-          /\.png$/i.test(params.output) &&
-          !params.output.includes("#")
-        ) {
-          const held = await ticket(context)
-          if (!held.bound.methods.includes("execute_code")) throw new HostError("method_disabled", "")
-          if (context.signal.aborted) throw context.signal.reason
-          output = await workspace.savedStill(context.sessionID, held.bound.scriptHandle, request)
-        }
-        const { preflight, ...started } = (output ?? (await program(context, "render", request))) as RenderStart & {
-          preflight?: unknown
-        }
-        const job = addTask(started, context.sessionID, workspace.origin(context.sessionID))
-        try {
-          await workspace.budget.spend(
-            context.sessionID,
-            1,
-            started.end - started.start + 1,
-            started.pixel_samples ?? 0,
-          )
-        } catch {
-          await workspace.record(context.sessionID, "budget_storage_error", { task: job.id })
-        }
-        return { task: job, preflight }
-      })
+      const unchanged = workspace.fence(context.sessionID)
+      const { task, preflight } = await renderSlot(
+        async (transfer) => {
+          unchanged()
+          const budget = workspace.budget.remaining(context.sessionID)
+          const request = {
+            ...params,
+            budget,
+            renderMode,
+            private_worker: privateWorker,
+            persistent: params.persistent === true && privateWorker,
+          }
+          let output: unknown
+          if (
+            request.persistent &&
+            renderMode === "auto" &&
+            (params.unsaved ?? "refuse") === "refuse" &&
+            typeof params.output === "string" &&
+            /\.png$/i.test(params.output) &&
+            !params.output.includes("#")
+          ) {
+            const held = await ticket(context)
+            if (!held.bound.methods.includes("execute_code")) throw new HostError("method_disabled", "")
+            if (context.signal.aborted) throw context.signal.reason
+            output = await workspace.savedStill(context.sessionID, held.bound.scriptHandle, request)
+          }
+          const { preflight, ...started } = (output ?? (await program(context, "render", request))) as RenderStart & {
+            preflight?: unknown
+          }
+          const job = addTask(started, context.sessionID, workspace.origin(context.sessionID))
+          transfer()
+          job.directory = ctx.location.directory
+          workspace.follow(context.sessionID, job)
+          try {
+            await workspace.budget.spend(
+              context.sessionID,
+              1,
+              started.end - started.start + 1,
+              started.pixel_samples ?? 0,
+            )
+          } catch {
+            await workspace.record(context.sessionID, "budget_storage_error", { task: job.id })
+          }
+          return { task: job, preflight }
+        },
+        { owner: context.sessionID, signal: AbortSignal.any([context.signal, workspace.closed]) },
+      )
       await workspace.record(context.sessionID, "render", { task: task.id, output: task.output, renderMode })
-      workspace.follow(context.sessionID, task)
       return json({ ...taskStatus(task), preflight, ...(task.saved_first ? { saved_first: true } : {}) })
     },
 

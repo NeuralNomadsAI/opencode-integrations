@@ -234,6 +234,8 @@ def draw_status(layout):
         layout.label(text="Looking for OpenCode services…", icon="TIME")
     else:
         layout.label(text="Offered to %d of %d OpenCode service(s)." % (reached, len(results)), icon="LINKED")
+        for outcome in sorted(set(r["outcome"] for r in results) - {"accepted", "renewed"}):
+            layout.label(text="Service handshake: " + outcome, icon="ERROR")
     if _session.core.quarantined:
         layout.label(text="Quarantined: a failed change could not be undone.", icon="ERROR")
 
@@ -276,7 +278,24 @@ def _on_load(*_args):
         _session.core.quarantined = False
 
 
+@persistent
+def _render_frame(scene, *_args):
+    if _session is not None:
+        _session.app.render_frame = scene.frame_current
+
+
+@persistent
+def _render_end(*_args):
+    if _session is not None:
+        _session.app.render_frame = None
+
+
 _HANDLERS = (
+    ("render_init", _render_frame),
+    ("render_pre", _render_frame),
+    ("render_complete", _render_end),
+    ("render_cancel", _render_end),
+    ("load_post", _render_end),
     ("depsgraph_update_post", _on_change),
     ("undo_post", _on_history),
     ("redo_post", _on_history),
@@ -329,7 +348,7 @@ def register():
 
 def _start_offer():
     # A Blender that OpenCode Link started to render (render.render_animation) is never offered.
-    if os.environ.get("OPENCODE_LINK_ROLE") in ("render", "verify"):  # a background Blender of blender_render or verify
+    if bpy.app.background and os.environ.get("OPENCODE_LINK_ROLE") in ("render", "verify"):
         return None
     if _session is not None:
         _session.start(preferences())

@@ -32,7 +32,7 @@
         "fr": "Inspecter et modifier des scènes dans Blender avec ou sans interface, les prévisualiser dans CodeNomad, vérifier les fichiers enregistrés et lancer des rendus isolés."
       },
       "app": { "name": "Blender", "versions": ">=5.3" },
-      "host": { "protocol": 1, "range": "^0.6.0" },
+      "host": { "protocol": 1, "range": "^0.6.1" },
       "docs": "https://github.com/NeuralNomadsAI/opencode-integrations/blob/main/integrations/blender/plugin/README.md",
       "status": "preview",
       "sources": { "git": ["github:NeuralNomadsAI/opencode-integrations#main::path:integrations/blender/plugin"] }

@@ -73,6 +73,7 @@ export function createJobs() {
     const action = params.action ?? (params.id ? "status" : "list")
     if (action === "list")
       return {
+        scope: "conversation",
         jobs: [
           ...[...jobs.values()].filter((j) => j.owner === owner).map(summary),
           ...renders.map((t) => ({

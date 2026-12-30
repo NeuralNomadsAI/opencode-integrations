@@ -19,8 +19,8 @@ import {
 import { label, production } from "./production.ts"
 import { programCode } from "./programs.ts"
 import { recovery } from "./recovery.ts"
-import { budgets, resources } from "./resources.ts"
-import { cancelTask, isRendering, type RenderTask, taskStatus } from "./tasks.ts"
+import { acquireWorker, budgets, resources, workerRenders } from "./resources.ts"
+import { cancelTask, isRendering, listTasks, panelTaskStatus, type RenderTask, taskStatus } from "./tasks.ts"
 
 type Instance = {
   number: number
@@ -198,14 +198,99 @@ export function createWorkspace(
   const deferredViews = new Set<string>()
   let emit = (_sessionID: string) => {}
   let disposed = false
+  const shutdown = new AbortController()
+  const waiting = new Map<string, number>()
+  function enterQueue(id: string, subscribe?: () => () => void) {
+    const off = subscribe?.()
+    const count = waiting.get(id) ?? 0
+    waiting.set(id, count + 1)
+    if (!count) emit(id)
+    return () => {
+      off?.()
+      const remaining = (waiting.get(id) ?? 1) - 1
+      if (remaining) waiting.set(id, remaining)
+      else {
+        waiting.delete(id)
+        emit(id)
+      }
+    }
+  }
+  // The host panel only consumes events for its own conversation. Invalidate
+  // recent readers too, so a mission child can render while its parent watches.
+  const panels = new Map<string, number>()
+  let hadActivity = false
+  const refreshPanels = setInterval(() => {
+    if (!panels.size) return
+    const directory = reader.location.directory
+    const activity =
+      waiting.size > 0 ||
+      workerRenders(directory, "").length > 0 ||
+      listTasks().some((t) => t.directory === directory && (!t.finished || Date.now() - t.finished < 30000))
+    for (const [id, seen] of panels) {
+      if (Date.now() - seen > 30000) panels.delete(id)
+      else if (activity || hadActivity || defaults.registry.binding(id) || Date.now() - seen >= 10000) emit(id)
+    }
+    hadActivity = activity
+  }, 2000)
+  refreshPanels.unref()
+
+  async function panelProgress(id: string) {
+    const directory = reader.location.directory
+    const binding = defaults.registry.binding(id)
+    let desktopFrame: number | undefined
+    if (binding?.methods.includes("status")) {
+      const report = (await requestHost(binding.endpoint, "status", {}, { timeoutMs: 750 }).catch(() => undefined)) as
+        | { render_frame?: number }
+        | undefined
+      if (defaults.registry.binding(id)?.offerID === binding.offerID && Number.isSafeInteger(report?.render_frame))
+        desktopFrame = report?.render_frame
+    }
+    const renderJobs = listTasks()
+      .filter((t) => t.directory === directory && (!t.finished || Date.now() - t.finished < 30000))
+      .map((task) => {
+        const r = panelTaskStatus(task)
+        const local = task.owner === id
+        return {
+          task: r.task,
+          local,
+          state: r.state,
+          frames: r.frames,
+          samples: r.samples,
+          elapsed: r.elapsed_s,
+          remaining: r.remaining_s,
+          ...(local
+            ? {
+                origin: task.origin,
+                output: task.output,
+                error: r.error,
+                cancellable: !task.finished && watchers.has(task.id) && !task.persistent,
+              }
+            : {}),
+        }
+      })
+    return { renderJobs, workerRenders: workerRenders(directory, id), desktopFrame }
+  }
+  function capacity(id: string) {
+    const offers = defaults.registry.hosts().offers
+    return {
+      ...resources(id),
+      waiting_here: waiting.has(id),
+      desktop: {
+        offered: offers.length,
+        compatible: offers.filter((o) => o.protocol === "ok").length,
+        attached: !!defaults.registry.binding(id),
+      },
+    }
+  }
 
   function readStatus(id: string, panel = false) {
     const instance = panel ? viewed(id) : instances.get(id)
     const jobs = renders.get(id)
     const task = jobs?.at(-1)
-    const progress = task && taskStatus(task)
+    const progress = task && (panel ? panelTaskStatus(task) : taskStatus(task))
     return {
       mode: instance?.selected ? "headless" : "interactive",
+      scope: "conversation",
       useUserSettings: !factorySessions.has(id),
       renderMode: renderModes.get(id) ?? "auto",
       interactive: interactive.attachedTo(id),
@@ -227,6 +312,7 @@ export function createWorkspace(
           name: item.name,
           label: display(id, item),
           instanceID: item.generation,
+          slot: item.worker.status().slot,
           pid,
           phase,
           file,
@@ -237,7 +323,12 @@ export function createWorkspace(
       checkpoints: instance?.checkpoints,
       jobs: jobs
         ?.filter((t) => !t.finished)
-        .map((t) => ({ task: t.id, origin: t.origin, state: taskStatus(t).state, output: t.output })),
+        .map((t) => ({
+          task: t.id,
+          origin: t.origin,
+          state: (panel ? panelTaskStatus(t) : taskStatus(t)).state,
+          output: t.output,
+        })),
       preview: instance?.preview?.frame_seq,
       aspect: instance?.preview && instance.preview.width / instance.preview.height,
       orbit: instance?.orbit,
@@ -266,25 +357,43 @@ export function createWorkspace(
     factory: boolean,
     panel = false,
     old?: Instance,
+    signal?: AbortSignal,
+    expected?: () => void,
+    admission?: { replacement?: NonNullable<Instance["sleeping"]>; onWait?: () => () => void },
   ) {
     if (disposed || pools.get(id)?.get(name) !== old) throw new Error("Blender target changed before launch.")
-    const worker = launchHeadless(
-      marker,
-      blenderBinary(executable),
-      file,
-      () => emit(id),
-      factory,
-      old?.worker.status().phase === "ready",
-    )
+    const executablePath = blenderBinary(executable)
+    const cancel = signal ? AbortSignal.any([signal, shutdown.signal]) : shutdown.signal
+    const replacement = admission?.replacement
+    const release =
+      old && replacement
+        ? await old.worker.stopForReplacement()
+        : await acquireWorker(id, cancel, undefined, () => enterQueue(id, admission?.onWait))
+    if (old && replacement) old.sleeping = replacement
+    let worker: ReturnType<typeof launchHeadless>
+    try {
+      const owner = await defaults.bindings.snapshot(id, cancel)
+      cancel.throwIfAborted()
+      if (!owner) throw new Error("Cannot verify conversation ownership.")
+      expected?.()
+      if (pools.get(id)?.get(name) !== old) throw new Error("Blender target changed while waiting for capacity.")
+      release.lease.directory = reader.location.directory
+      worker = launchHeadless(marker, executablePath, file, () => emit(id), factory, release)
+    } catch (error) {
+      release()
+      throw error
+    }
     const registry = worker.registry
     const bindings = createSessionBindings(registry, reader)
     const attachments = createAttachments({ registry, owns: bindings.snapshot })
     const host = createHostSession({ ...defaults, registry, bindings, attachments })
     try {
       await worker.ready
+      cancel.throwIfAborted()
       const offer = registry.hosts().offers[0]
       if (!offer || (await bindings.attach(offer.offerID, id)).outcome !== "attached")
         throw new Error("Cannot bind this background Blender to the conversation.")
+      cancel.throwIfAborted()
       const next: Instance = {
         number: old?.number ?? (serials.get(id) ?? 0) + 1,
         identity: old?.identity ?? randomUUID(),
@@ -350,10 +459,10 @@ export function createWorkspace(
       rmSync(path, { force: true })
     }
   }
-  async function restart(id: string, item: Instance) {
+  async function restart(id: string, item: Instance, signal?: AbortSignal) {
     if (!item.recovery) throw new Error("Blender closed. Restart or restore a saved scene.")
     const point = await item.recovery.restore()
-    const next = await launch(id, item.name, point.file, point.factory, false, item)
+    const next = await launch(id, item.name, point.file, point.factory, false, item, signal)
     next.recovery = item.recovery
     next.recovered = point.file
     next.idle = item.idle
@@ -362,11 +471,54 @@ export function createWorkspace(
     return next
   }
 
-  async function restore(id: string, item: Instance, point: { id: string; file: string }) {
+  async function restore(
+    id: string,
+    item: Instance,
+    point: { id: string; file: string },
+    signal?: AbortSignal,
+    fallback = point,
+  ) {
     // Keep // relative textures and library links relative to the snapshot.
     const path = join(dirname(point.file), `Blender-restored-${randomUUID()}.blend`)
     await copyFile(point.file, path, constants.COPYFILE_EXCL)
-    const next = await launch(id, item.name, path, item.worker.status().profile === "factory", false, item)
+    let next: Instance
+    try {
+      // A restore replaces this exact private worker. Keep its slot at the
+      // limit and wait for the old process to close before starting the new one.
+      const { workers, max_workers } = resources()
+      const replace = workers >= max_workers && item.worker.status().phase === "ready"
+      if (replace) {
+        if (!(await defaults.bindings.snapshot(id, signal))) throw new Error("Cannot verify conversation ownership.")
+        if (item.streaming || pendingStops.has(item)) await stopStream(item)
+        await item.worker.refresh()
+        signal?.throwIfAborted()
+        const state = item.worker.status()
+        if (
+          disposed ||
+          pools.get(id)?.get(item.name) !== item ||
+          state.phase !== "ready" ||
+          state.rendering ||
+          item.rendering ||
+          item.drawing ||
+          renders.get(id)?.some((t) => t.persistent && t.origin?.instanceID === item.generation && isRendering(t))
+        )
+          throw new Error("Cannot replace a busy Blender at capacity. Recovery snapshot retained.")
+      }
+      next = await launch(
+        id,
+        item.name,
+        path,
+        item.worker.status().profile === "factory",
+        false,
+        item,
+        signal,
+        undefined,
+        { replacement: replace ? fallback : undefined },
+      )
+    } catch (error) {
+      rmSync(path, { force: true })
+      throw error
+    }
     next.checkpoints = item.checkpoints
     next.snapshot = item.snapshot
     next.recovery = item.recovery
@@ -389,6 +541,7 @@ export function createWorkspace(
         switching.has(id) ||
         panelBusy.has(id) ||
         item.rendering ||
+        item.worker.status().rendering ||
         renders.get(id)?.some((t) => t.origin?.instanceID === item.generation && watchers.has(t.id))
       )
         return arm(id)
@@ -414,14 +567,14 @@ export function createWorkspace(
   }
 
   const waking = new WeakMap<Instance, Promise<Instance>>()
-  async function wake(id: string, item: Instance) {
+  async function wake(id: string, item: Instance, signal?: AbortSignal) {
     const point = item.sleeping
     if (!point) return item
     const pending = waking.get(item)
     if (pending) return pending
     if (pools.get(id)?.get(item.name) !== item) throw new Error("Blender target changed before resume.")
     const resume = async () => {
-      await restore(id, item, point)
+      await restore(id, item, point, signal)
       const resumed = pools.get(id)?.get(item.name)
       if (!resumed || resumed.identity !== item.identity) throw new Error("Blender target changed during resume.")
       await record(id, "wake", { source: point.file }, resumed)
@@ -501,7 +654,7 @@ export function createWorkspace(
   }
 
   function follow(id: string, task: RenderTask) {
-    if (disposed) return
+    if (disposed || watchers.has(task.id)) return
     const jobs = renders.get(id) ?? []
     for (const old of jobs) {
       if (!old.finished) continue
@@ -521,6 +674,18 @@ export function createWorkspace(
     watchers.set(task.id, timer)
   }
 
+  async function stopStream(item: Instance, defer = false) {
+    if (defer) pendingStops.add(item)
+    else {
+      await item.worker.viewport({ stream: false })
+      pendingStops.delete(item)
+    }
+    item.streaming = false
+    item.remoteJob = undefined
+    item.streamID = undefined
+    item.remoteFrame = undefined
+  }
+
   async function control(
     id: string,
     action: string,
@@ -532,6 +697,7 @@ export function createWorkspace(
     close?: "save_close" | "discard_close",
     expected?: () => void,
     panel = false,
+    onWait?: () => () => void,
   ) {
     const status = (key: string) => readStatus(key, panel)
     const current = () => (panel ? viewed(id) : instances.get(id))
@@ -544,7 +710,7 @@ export function createWorkspace(
       // A paused panel waits for the unlock event rather than retrying in a
       // tight loop while another panel action or idle check owns admission.
       if (panel && (switching.has(id) || panelBusy.has(id))) state.viewPending = true
-      return state
+      return { ...state, capacity: capacity(id) }
     }
     if (action === "history") {
       const path = journalFile(id)
@@ -563,7 +729,7 @@ export function createWorkspace(
       }
     }
     const args = (input ?? {}) as Record<string, unknown>
-    if (action === "resources") return resources()
+    if (action === "resources") return capacity(id)
     if (["board", "wait", "comment", "assign", "approve", "reject", "plan", "claim", "release"].includes(action)) {
       if (
         args.assignee !== undefined &&
@@ -574,7 +740,7 @@ export function createWorkspace(
     }
     if (action === "cancel") {
       const task = renders.get(id)?.find((job) => job.id === taskID)
-      if (!task || !watchers.has(task.id)) throw new Error("No matching render.")
+      if (!task || task.persistent || !watchers.has(task.id)) throw new Error("No matching render.")
       cancelTask(task)
       emit(id)
       return status(id)
@@ -611,7 +777,7 @@ export function createWorkspace(
         existing.worker.status().phase === "closed" &&
         action === "resume"
       ) {
-        await restart(id, existing)
+        await restart(id, existing, signal)
         return status(id)
       }
       if (action === "recovery") {
@@ -631,7 +797,7 @@ export function createWorkspace(
         existing?.sleeping &&
         !["interactive", "stop", "select", "start", "start_factory", "stream_off", "idle", "budget"].includes(action)
       )
-        existing = await wake(id, existing)
+        existing = await wake(id, existing, signal)
       if (action === "idle") {
         const seconds = Number((args.params as { seconds?: number })?.seconds)
         if (!existing?.selected || !Number.isInteger(seconds) || seconds < 0 || seconds > 86400)
@@ -719,6 +885,7 @@ export function createWorkspace(
           "start_factory",
           "interactive",
           "transfer",
+          "restore",
           "preview",
           "viewport",
           "preview_render",
@@ -726,12 +893,7 @@ export function createWorkspace(
           "stream",
         ].includes(action)
       ) {
-        if (choosing && existing === instances.get(id) && active.has(id)) pendingStops.add(existing)
-        else await existing.worker.viewport({ stream: false })
-        existing.streaming = false
-        existing.remoteJob = undefined
-        existing.streamID = undefined
-        existing.remoteFrame = undefined
+        await stopStream(existing, choosing && existing === instances.get(id) && active.has(id))
       }
       if (action === "stream_off") return { status: "unavailable" }
       if (action === "stream") {
@@ -823,6 +985,10 @@ export function createWorkspace(
           point?.file ?? file,
           point?.factory ?? (action === "start_factory" || factorySessions.has(id)),
           panel,
+          undefined,
+          signal,
+          expected,
+          { onWait },
         )
         if (point) {
           launched.recovered = point.file
@@ -915,7 +1081,7 @@ export function createWorkspace(
             throw new Error("This Blender was replaced. Refresh the panel.")
           if (!next.sleeping && next.worker.status().phase !== "ready")
             throw new Error("Blender closed. Restore it before selecting it.")
-          const ready = await wake(id, next)
+          const ready = await wake(id, next, signal)
           ready.selected = true
           if (!panel) instances.set(id, ready)
           if (ready === instances.get(id)) {
@@ -929,7 +1095,7 @@ export function createWorkspace(
           if (!point) throw new Error("No matching snapshot.")
           const backup = await checkpoint(existing)
           existing.checkpoints.push(backup)
-          await restore(id, existing, point)
+          await restore(id, existing, point, signal, backup)
           const restored = current()
           if (restored) restored.identity = restored.generation
           if (restored?.recovery) await capture(restored)
@@ -1043,6 +1209,7 @@ export function createWorkspace(
 
   return {
     control,
+    closed: shutdown.signal,
     budget,
     async agentBudget(id: string, params: Record<string, unknown>) {
       await budget.load(id)
@@ -1064,8 +1231,11 @@ export function createWorkspace(
     record,
     hasWorker: (id: string) => instances.has(id),
     origin,
-    panel(id: string, action: string, input?: unknown, taskID?: string, close?: "save_close" | "discard_close") {
-      return control(id, action, undefined, false, taskID, input, undefined, close, undefined, true)
+    async panel(id: string, action: string, input?: unknown, taskID?: string, close?: "save_close" | "discard_close") {
+      const result = await control(id, action, undefined, false, taskID, input, undefined, close, undefined, true)
+      if (["remote_view", "remote_frame", "stream", "stream_off"].includes(action)) return result
+      panels.set(id, Date.now())
+      return { ...result, ...(await panelProgress(id)) }
     },
     guard,
     pin,
@@ -1326,9 +1496,9 @@ export function createWorkspace(
         if (disposed || (target?.selected && intended !== identity(id))) throw new Error("Blender target changed.")
         await budget.load(id)
         let item = instances.get(id)
-        if (item?.selected && item.sleeping) item = await wake(id, item)
+        if (item?.selected && item.sleeping) item = await wake(id, item, readSignal)
         else if (item?.selected && item.recovery && item.worker.status().phase === "closed")
-          item = await restart(id, item)
+          item = await restart(id, item, readSignal)
         if (item?.drawing) {
           deferredViews.add(id)
           await item.remoteJob?.catch(() => {})
@@ -1356,6 +1526,9 @@ export function createWorkspace(
     },
     async dispose() {
       disposed = true
+      shutdown.abort()
+      clearInterval(refreshPanels)
+      panels.clear()
       for (const waiters of panelWaiters.values()) for (const done of waiters) done()
       panelWaiters.clear()
       for (const queue of readers.values()) for (const reader of queue) reader.cancel()

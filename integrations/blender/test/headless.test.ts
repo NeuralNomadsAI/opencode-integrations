@@ -8,6 +8,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { stripTypeScriptTypes } from "node:module"
@@ -22,6 +23,36 @@ import { readPackage } from "../plugin/src/integration.ts"
 import { production } from "../plugin/src/production.ts"
 import { resources } from "../plugin/src/resources.ts"
 import { announcement, loadPlugin, memoryStorage } from "./helpers/plugin.ts"
+
+it("accepts alternate Windows project casing but rejects a redirected delivery folder", {
+  skip: process.platform !== "win32",
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), "blender-case-"))
+  try {
+    const project = join(root, "Project")
+    mkdirSync(project)
+    const board = production(join(root, "PROJECT"))
+    const spec = { name: "asset", recipe: "mesh:1" }
+    await board("a", "plan", spec)
+    await board("a", "claim", spec)
+    const snapshot = join(root, "PROJECT", ".private", "blender-production", "test.blend")
+    writeFileSync(snapshot, "snapshot")
+    writeFileSync(join(project, "mesh.glb"), "geometry")
+    await board("a", "publish", { ...spec, artifacts: ["mesh.glb"] }, snapshot)
+    const lookup = async () => (await board("b", "lookup", spec)) as { hit: boolean; file: string }
+    const cached = await lookup()
+    assert.equal(cached.hit, true)
+    const folder = `${cached.file}.files`
+    rmSync(folder, { recursive: true })
+    const replacement = join(root, "replacement")
+    mkdirSync(replacement)
+    writeFileSync(join(replacement, "mesh.glb"), "geometry")
+    symlinkSync(replacement, folder, "junction")
+    assert.equal((await lookup()).hit, false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 it("reuses only intact deliveries built with identical project inputs", async () => {
   const directory = mkdtempSync(join(tmpdir(), "blender-cache-"))

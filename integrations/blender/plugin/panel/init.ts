@@ -253,7 +253,12 @@ async function act(action: string, payload = {}) {
       remote.paused = false
       void pull(remote)
     }
-    if (action !== "status" || error === t("Plugin unavailable", "Plugin indisponible")) error = ""
+    if (
+      action !== "status" ||
+      error === t("Plugin unavailable", "Plugin indisponible") ||
+      error === t("Cannot reach Blender", "Connexion à Blender impossible")
+    )
+      error = ""
   } catch (_) {
     if (seq === generation) error = t("Cannot reach Blender", "Connexion à Blender impossible")
   } finally {
@@ -291,7 +296,7 @@ cn.contextChanged.Connect((next) => {
   void act("status")
 })
 cn.plugin.changed.Connect((event) => {
-  if (event.sessionId === ctx.sessionId) void act("status")
+  if ((event.sessionId ?? event.sessionID) === ctx.sessionId) void act("status")
 })
 void act("status")
 
@@ -695,6 +700,51 @@ module.exports = {
       ]),
     ]
     if (error) rows.push(ui.text(error, { color: "danger" }))
+    const capacity = state?.capacity
+    if (capacity) {
+      rows.push(
+        note(
+          `Headless ${capacity.workers}/${capacity.max_workers} · ${t("Render slots", "Places de rendu")} ${capacity.renders}/${capacity.max_renders} · Link ${capacity.desktop.offered}`,
+        ),
+      )
+      if (capacity.waiting_here) rows.push(note(t("Waiting for a worker…", "En attente d’un worker…")))
+      if (capacity.waiting_renders)
+        rows.push(note(`${t("Queued renders", "Rendus en attente")} · ${capacity.waiting_renders}`))
+    }
+    const other = t("Other session", "Autre session")
+    if (state?.desktopFrame != null)
+      rows.push(ui.text(`${t("Desktop render", "Rendu graphique")} · ${t("Frame", "Image")} ${state.desktopFrame}`))
+    for (const w of state?.workerRenders || []) {
+      const source = w.local ? sceneName(state.workers.find((item) => item.slot === w.slot)) : other
+      rows.push(
+        ui.text(
+          `${source} · ${renderState("rendering")}${w.frame != null ? ` · ${t("Frame", "Image")} ${w.frame}` : ""}`,
+        ),
+      )
+    }
+    for (const r of state?.renderJobs ?? (state?.render ? [state.render] : [])) {
+      const source = r.local === false ? other : sceneName(r.origin)
+      const count = r.frames.total > 1
+      const progress = Math.floor((100 * r.frames.done) / Math.max(1, r.frames.total))
+      rows.push(ui.text(`${source} · ${renderState(r.state)}${count ? ` · ${progress} %` : ""}`))
+      if (count) {
+        rows.push(ui.box({ fill: "control", h: 5 }, [ui.box({ fill: "accent", w: `${progress}%`, h: 5 })]))
+        rows.push(metric(t("Frames", "Images"), `${r.frames.done} / ${r.frames.total}`))
+      }
+      if (r.state === "rendering" && r.samples) rows.push(metric(t("Samples", "Échantillons"), r.samples))
+      rows.push(metric(t("Elapsed", "Temps écoulé"), duration(r.elapsed)))
+      if (r.state === "rendering" && count && Number.isFinite(r.remaining))
+        rows.push(metric(t("Remaining", "Temps restant"), `≈ ${duration(Math.max(1, r.remaining))}`))
+      if (r.output) rows.push(note(r.output.split(/[\\/]/).pop()))
+      if (r.error) rows.push(ui.text(r.error, { color: "danger" }))
+      if (r.cancellable)
+        rows.push(
+          ui.button(t("Cancel render", "Annuler le rendu"), {
+            disabled: busy,
+            onPress: () => void act("cancel", { task: r.task }),
+          }),
+        )
+    }
     if (!selected)
       rows.push(
         note(state?.interactive?.label || t("No interactive Blender attached", "Aucun Blender interactif associé")),
@@ -866,38 +916,6 @@ module.exports = {
       rows.push(...closeControls(w))
     }
     if (state?.budget) rows.push(ui.col({ key: `budget-${ctx.sessionId}`, gap: 10 }, budgetControls()))
-    const r = state?.render
-    if (r) {
-      const progress = Math.round((100 * r.frames.done) / Math.max(1, r.frames.total))
-      rows.push(ui.text(`${t("Render", "Rendu")} · ${renderState(r.state)} · ${progress} %`))
-      if (r.origin && r.origin.instanceID !== state.instanceID) rows.push(note(sceneName(r.origin)))
-      rows.push(ui.box({ fill: "control", h: 5 }, [ui.box({ fill: "accent", w: `${progress}%`, h: 5 })]))
-      rows.push(
-        metric(t("Frames", "Images"), `${r.frames.done} / ${r.frames.total}`),
-        metric(t("Elapsed", "Temps écoulé"), duration(r.elapsed)),
-      )
-      if (r.state === "rendering" && r.frames.total > 1 && r.frames.done < r.frames.total) {
-        const known = Number.isFinite(r.remaining)
-        rows.push(
-          metric(t("Remaining", "Temps restant"), known ? `≈ ${duration(Math.max(1, r.remaining))}` : "—"),
-          metric(t("Estimated total", "Durée estimée"), known ? `≈ ${duration(r.elapsed + r.remaining)}` : "—"),
-        )
-      }
-      rows.push(note(r.output))
-      if (r.error) rows.push(ui.text(r.error, { color: "danger" }))
-      for (const job of state.jobs || [])
-        rows.push(
-          ui.button(
-            state.jobs.length === 1 && job.origin?.instanceID === state.instanceID
-              ? t("Cancel render", "Annuler le rendu")
-              : `${t("Cancel", "Annuler")} · ${sceneName(job.origin)} · ${job.output.split(/[\\/]/).pop()}`,
-            {
-              disabled: busy,
-              onPress: () => void act("cancel", { task: job.task }),
-            },
-          ),
-        )
-    }
     return ui.col({ gap: 10, pad: 12, scrollY: true }, rows)
   },
 }

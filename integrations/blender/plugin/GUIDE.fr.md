@@ -72,6 +72,32 @@ Lorsqu’une vue directe est active, le prochain message peut inclure une image
 de cette vue (largeur maximale 640 pixels). Une image inchangée est ignorée.
 Arrêter la vue directe pour désactiver ce contexte visuel.
 
+## Capacité et suivi des rendus
+
+`hosts(status)` présente les instances de la conversation. Son champ `capacity`
+reprend `hosts(resources)` pour tout le service OpenCode : comparer `service`
+et `at` avant de rapprocher deux relevés. Une liste locale vide reste possible
+avec 4 places occupées par d’autres conversations. `slots` précise leur état,
+`local`, la dernière mise à jour et les rendus internes. `untracked_workers`
+signale les réservations héritées sans identité vérifiable. Une absence de
+signal pendant une minute (`silent`) peut correspondre à un calcul long.
+Elle ne déclenche aucun arrêt.
+
+À saturation, les demandes attendent dans l’ordre d’arrivée, jusqu’à 60 s
+par défaut (`NEURALNOMADS_BLENDER_WAIT_MS`, en millisecondes). La file accepte
+64 demandes. Une place libérée réveille une demande. Seules les instances
+privées consomment ces places. Pour une fenêtre graphique absente de `desktop`,
+vérifier le statut de l’offre, le service et le dossier de configuration dans
+les préférences d’OpenCode Link. L’ouverture du fichier seule ne suffit pas.
+
+Le panneau suit les tâches `blender_render` du même dossier et du même service.
+Les autres conversations apparaissent sans chemin ni commande d’annulation.
+Les résultats restent visibles 30 s. La durée restante repose sur les images
+déjà calculées ; les échantillons dépendent du moteur. Un rendu interne ou
+graphique peut afficher l’image courante même avec **0/2 places de rendu** :
+ces places concernent les opérations réservées par le plugin. Pour le suivi
+graphique, associer la fenêtre et installer la version mise à jour de Link.
+
 ## Réglages et budget
 
 **Automatique** autorise les optimisations de rendu et les paramètres demandés

@@ -1,5 +1,16 @@
 # OpenCode for Blender — changes
 
+## 0.6.1 (unreleased) — worker capacity and render progress
+
+- Separate conversation workers from daemon capacity and desktop offers.
+  Queue worker starts and isolated renders for up to 60 seconds by default
+  (`NEURALNOMADS_BLENDER_WAIT_MS`). A missed heartbeat alone never frees a slot.
+- Let an unbound automatic request use a verified desktop offer while waiting.
+  Show service handshake failures in OpenCode Link preferences.
+- Show concurrent renders in the CodeNomad panel, including read-only progress
+  from other conversations in the same project. Report in-process render frames
+  without a live viewport. Desktop frame reporting requires OpenCode Link 0.6.1.
+
 ## 0.6.0 (unreleased) — private Blender sessions and CodeNomad
 
 Desktop users should update OpenCode Link to 0.6.0. Background workers
