@@ -5,7 +5,14 @@ import { join } from "node:path"
 import { it } from "node:test"
 import { fileURLToPath } from "node:url"
 import { startFakeHost } from "../../../packages/testing/src/index.ts"
-import { defaultBinaryPath, defaultRuntimeDir, inspectHost, installHost } from "../plugin/src/host-install.ts"
+import {
+  defaultBinaryPath,
+  defaultRuntimeDir,
+  hasValidRuntime,
+  inspectHost,
+  installHost,
+  runInstallRuntimeProcess,
+} from "../plugin/src/host-install.ts"
 import { readPackage } from "../plugin/src/integration.ts"
 import { listProjectScenes } from "../plugin/src/launcher.ts"
 import { announcement, loadPlugin } from "./helpers.ts"
@@ -226,6 +233,7 @@ it("installs usd-previs binary and NVIDIA runtime atomically and reports inspect
       runInstallRuntime: async (_bin, runtimeDir) => {
         runtimeCalled = true
         mkdirSync(join(runtimeDir, "ovstage", "bin"), { recursive: true })
+        writeFileSync(join(runtimeDir, "ovstage", ".complete"), "0.4.0\n")
         mkdirSync(join(runtimeDir, "ovrtx", "bin", "library", "mdl", "Base"), { recursive: true })
         mkdirSync(join(runtimeDir, "ovrtx", "bin", "cache", "shadercache", "vulkan", "gpu_foundation", "common"), {
           recursive: true,
@@ -246,6 +254,57 @@ it("installs usd-previs binary and NVIDIA runtime atomically and reports inspect
     assert.ok(existsSync(defaultBinaryPath(env, "win32")))
     assert.ok(existsSync(defaultRuntimeDir(env, "win32")))
     assert.deepEqual(inspectHost(env, "win32"), { kind: "found", version: "0.1.1" })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it("rejects an empty ovstage/bin as incomplete and times out stalled runtime installation cleanly", async () => {
+  const root = mkdtempSync(join(tmpdir(), "usd-runtime-guard-"))
+  try {
+    const env = { USD_PREVIS_DATA_DIR: root, PATH: "" }
+    const binPath = defaultBinaryPath(env, process.platform)
+    const runtimeDir = defaultRuntimeDir(env, process.platform)
+    mkdirSync(join(root, "bin"), { recursive: true })
+    writeFileSync(binPath, Buffer.alloc(2048, 0x4d))
+    mkdirSync(join(runtimeDir, "ovstage", "bin"), { recursive: true })
+    mkdirSync(join(runtimeDir, "ovrtx", "bin", "library", "mdl", "Base"), { recursive: true })
+    mkdirSync(join(runtimeDir, "ovrtx", "bin", "cache", "shadercache", "vulkan", "gpu_foundation", "common"), {
+      recursive: true,
+    })
+    writeFileSync(join(runtimeDir, "ovrtx", "bin", "library", "mdl", "Base", "OmniPBR.mdl"), "")
+    writeFileSync(
+      join(runtimeDir, "ovrtx", "bin", "cache", "shadercache", "vulkan", "gpu_foundation", "common", "version"),
+      "1",
+    )
+
+    assert.equal(hasValidRuntime(runtimeDir), false)
+    assert.deepEqual(inspectHost(env, process.platform), { kind: "not-found" })
+
+    // A partial legacy ovstage/bin with only plugins/ must also be rejected.
+    mkdirSync(join(runtimeDir, "ovstage", "bin", "plugins"), { recursive: true })
+    assert.equal(hasValidRuntime(runtimeDir), false)
+
+    // A mismatched .complete version must fail even when legacy ovstage DLLs exist.
+    writeFileSync(join(runtimeDir, "ovstage", "bin", "ovstage.dll"), "")
+    writeFileSync(join(runtimeDir, "ovstage", "bin", "ovstage-dynamic.dll"), "")
+    writeFileSync(join(runtimeDir, "ovstage", "bin", "ovstage_history.dll"), "")
+    assert.equal(hasValidRuntime(runtimeDir), true)
+    writeFileSync(join(runtimeDir, "ovstage", ".complete"), "0.3.0\n")
+    assert.equal(hasValidRuntime(runtimeDir), false)
+
+    // A mismatched ovrtx .complete version must also be rejected.
+    writeFileSync(join(runtimeDir, "ovstage", ".complete"), "0.4.0\n")
+    assert.equal(hasValidRuntime(runtimeDir), true)
+    writeFileSync(join(runtimeDir, "ovrtx", ".complete"), "0.6.0\n")
+    assert.equal(hasValidRuntime(runtimeDir), false)
+
+    const started = Date.now()
+    await assert.rejects(
+      runInstallRuntimeProcess(process.execPath, runtimeDir, env, 150, ["-e", "setTimeout(() => {}, 30000)"]),
+      /NVIDIA runtime download timed out/,
+    )
+    assert.ok(Date.now() - started < 5000)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

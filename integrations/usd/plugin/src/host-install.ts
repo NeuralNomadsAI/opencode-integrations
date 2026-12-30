@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { delimiter, join } from "node:path"
 
@@ -14,6 +14,7 @@ export type InstallDeps = {
   arch?: string
   fetch?: typeof globalThis.fetch
   runInstallRuntime?: (binaryPath: string, runtimeDir: string, env: NodeJS.ProcessEnv) => Promise<void>
+  runtimeTimeoutMs?: number
 }
 
 export function defaultDataDir(
@@ -75,12 +76,36 @@ export function resolveUsdPrevisBinary(
   return null
 }
 
+const OVSTAGE_VERSION = "0.4.0"
+const OVRTX_VERSION = "0.7.0"
+
+function readMarker(path: string): string | null {
+  if (!existsSync(path)) return null
+  try {
+    return readFileSync(path, "utf8").trim()
+  } catch {
+    return ""
+  }
+}
+
 export function hasValidRuntime(runtimeDir: string): boolean {
   const ovrtx = join(runtimeDir, "ovrtx", "bin")
   const ovstage = join(runtimeDir, "ovstage", "bin")
+  const ovstageMarker = readMarker(join(runtimeDir, "ovstage", ".complete"))
+  const hasOvstage =
+    ovstageMarker !== null
+      ? existsSync(ovstage) && ovstageMarker === OVSTAGE_VERSION
+      : existsSync(ovstage) &&
+        existsSync(join(ovstage, "plugins")) &&
+        ((existsSync(join(ovstage, "ovstage.dll")) &&
+          existsSync(join(ovstage, "ovstage-dynamic.dll")) &&
+          existsSync(join(ovstage, "ovstage_history.dll"))) ||
+          readdirSync(ovstage).some((name) => name.endsWith(".so") || name.includes(".so.")))
+  const ovrtxMarker = readMarker(join(runtimeDir, "ovrtx", ".complete"))
   const hasShaders = existsSync(join(ovrtx, "cache", "shadercache", "vulkan", "gpu_foundation", "common", "version"))
   const hasMdl = existsSync(join(ovrtx, "library", "mdl", "Base", "OmniPBR.mdl"))
-  return existsSync(ovrtx) && existsSync(ovstage) && hasShaders && hasMdl
+  const hasOvrtx = existsSync(ovrtx) && hasShaders && hasMdl && (ovrtxMarker === null || ovrtxMarker === OVRTX_VERSION)
+  return hasOvstage && hasOvrtx
 }
 
 function readInstalledVersion(dataDir: string, runtimeDir: string): string | null {
@@ -111,25 +136,27 @@ export function inspectHost(
 
 function killTree(child: ChildProcess) {
   if (child.pid === undefined) return
+  if (process.platform === "win32") {
+    // usd-previs owns its download/extraction children via a kill-on-close Job Object.
+    child.kill()
+    return
+  }
   try {
-    if (process.platform === "win32") {
-      // If taskkill cannot run or fails, the installer itself is still stopped.
-      const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true })
-      killer.on("error", () => child.kill("SIGKILL"))
-      killer.on("exit", (code) => {
-        if (code !== 0) child.kill("SIGKILL")
-      })
-    } else {
-      process.kill(-child.pid, "SIGKILL")
-    }
+    process.kill(-child.pid, "SIGKILL")
   } catch {
     child.kill("SIGKILL")
   }
 }
 
-function runInstallRuntimeProcess(binaryPath: string, runtimeDir: string, env: NodeJS.ProcessEnv): Promise<void> {
+export function runInstallRuntimeProcess(
+  binaryPath: string,
+  runtimeDir: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs = RUNTIME_INSTALL_TIMEOUT_MS,
+  args: string[] = ["install-runtime", "--dir", runtimeDir],
+): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(binaryPath, ["install-runtime", "--dir", runtimeDir], {
+    const child = spawn(binaryPath, args, {
       env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
@@ -146,7 +173,7 @@ function runInstallRuntimeProcess(binaryPath: string, runtimeDir: string, env: N
     const timer = setTimeout(() => {
       timedOut = true
       killTree(child)
-    }, RUNTIME_INSTALL_TIMEOUT_MS)
+    }, timeoutMs)
     child.on("error", (err) => {
       // After a timeout, a failed kill must not settle early: only `close` (the process gone) does.
       if (timedOut) return
@@ -207,7 +234,6 @@ export async function installHost(
   const runtimeDir = defaultRuntimeDir(env, platform)
   const binPath = defaultBinaryPath(env, platform)
   const fetchFn = deps.fetch ?? globalThis.fetch
-  const runRuntime = deps.runInstallRuntime ?? runInstallRuntimeProcess
 
   try {
     mkdirSync(join(dataDir, "bin"), { recursive: true })
@@ -239,7 +265,12 @@ export async function installHost(
     }
 
     if (!hasValidRuntime(runtimeDir)) {
-      await runRuntime(binPath, runtimeDir, { ...env, USD_PREVIS_RUNTIME_DIR: runtimeDir })
+      const runtimeEnv = { ...env, USD_PREVIS_RUNTIME_DIR: runtimeDir }
+      if (deps.runInstallRuntime) {
+        await deps.runInstallRuntime(binPath, runtimeDir, runtimeEnv)
+      } else {
+        await runInstallRuntimeProcess(binPath, runtimeDir, runtimeEnv, deps.runtimeTimeoutMs)
+      }
     }
 
     writeFileSync(
